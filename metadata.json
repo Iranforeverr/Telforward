@@ -1,0 +1,6 @@
+{
+  "name": "Telegram Channel Forwarder",
+  "description": "اتصال به اکانت تلگرام و فوروارد پیام کانال به تمام چت‌های شخصی با کنترل سرعت و گزارش زنده",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

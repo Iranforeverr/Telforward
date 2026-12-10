@@ -1,0 +1,550 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckSquare,
+  Loader2,
+  RefreshCw,
+  Search,
+  Send,
+  Square,
+  Users,
+} from 'lucide-react';
+import type {
+  ChannelMessagePreview,
+  PrivateChatDialog,
+} from '../../shared/types';
+import { telegramApi } from '../lib/api';
+import { formatPersianDate, formatPersianNumber } from '../lib/formatters';
+
+interface PrivateChatsPanelProps {
+  token: string;
+  chats: PrivateChatDialog[];
+  chatsLoaded: boolean;
+  onChatsLoaded: (chats: PrivateChatDialog[]) => void;
+  selectedUserIds: Set<string>;
+  onChangeSelectedUserIds: (ids: Set<string>) => void;
+  selectedPost: ChannelMessagePreview | null;
+  onStartForwarding: (config: {
+    delaySeconds: number;
+    jitterSeconds: number;
+    dropAuthor: boolean;
+    silent: boolean;
+  }) => Promise<void>;
+  isJobActive: boolean;
+}
+
+type FilterSegment = 'humans' | 'contacts' | 'archived' | 'all_with_bots';
+
+export function PrivateChatsPanel({
+  token,
+  chats,
+  chatsLoaded,
+  onChatsLoaded,
+  selectedUserIds,
+  onChangeSelectedUserIds,
+  selectedPost,
+  onStartForwarding,
+  isJobActive,
+}: PrivateChatsPanelProps) {
+  const [loading, setLoading] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [filterSegment, setFilterSegment] = useState<FilterSegment>('humans');
+  const [excludeDeleted, setExcludeDeleted] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const [delaySeconds, setDelaySeconds] = useState(4);
+  const [dropAuthor, setDropAuthor] = useState(false);
+  const [silent, setSilent] = useState(false);
+
+  const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
+
+  async function fetchChats() {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await telegramApi.getPrivateChats(token);
+      onChatsLoaded(res.chats);
+      if (!chatsLoaded) {
+        const defaultIds = new Set(
+          res.chats
+            .filter((c) => !c.isBot && !c.isDeleted)
+            .map((c) => c.id)
+        );
+        onChangeSelectedUserIds(defaultIds);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در دریافت چت‌های شخصی');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!chatsLoaded) {
+      fetchChats();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatsLoaded]);
+
+  const counts = useMemo(() => {
+    const base = excludeDeleted ? chats.filter((c) => !c.isDeleted) : chats;
+    return {
+      humans: base.filter((c) => !c.isBot).length,
+      contacts: base.filter((c) => c.isContact && !c.isBot).length,
+      archived: base.filter((c) => c.isArchived).length,
+      all_with_bots: base.length,
+    };
+  }, [chats, excludeDeleted]);
+
+  const filteredChats = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return chats.filter((chat) => {
+      if (excludeDeleted && chat.isDeleted) return false;
+      if (filterSegment === 'humans' && chat.isBot) return false;
+      if (filterSegment === 'contacts' && (!chat.isContact || chat.isBot)) return false;
+      if (filterSegment === 'archived' && !chat.isArchived) return false;
+
+      if (q) {
+        const hay = [
+          chat.fullName,
+          chat.username || '',
+          chat.phone || '',
+          chat.id,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      }
+      return true;
+    });
+  }, [chats, excludeDeleted, filterSegment, searchQuery]);
+
+  const filteredSelectedCount = useMemo(() => {
+    return filteredChats.filter((c) => selectedUserIds.has(c.id)).length;
+  }, [filteredChats, selectedUserIds]);
+
+  const allFilteredSelected =
+    filteredChats.length > 0 && filteredSelectedCount === filteredChats.length;
+  const someFilteredSelected =
+    filteredSelectedCount > 0 && filteredSelectedCount < filteredChats.length;
+
+  useEffect(() => {
+    if (headerCheckboxRef.current) {
+      headerCheckboxRef.current.indeterminate = someFilteredSelected;
+    }
+  }, [someFilteredSelected]);
+
+  function handleSelectAllFiltered() {
+    const next = new Set(selectedUserIds);
+    for (const c of filteredChats) {
+      next.add(c.id);
+    }
+    onChangeSelectedUserIds(next);
+  }
+
+  function handleClearAll() {
+    onChangeSelectedUserIds(new Set());
+  }
+
+  function handleToggleHeaderCheckbox() {
+    if (allFilteredSelected) {
+      const next = new Set(selectedUserIds);
+      for (const c of filteredChats) {
+        next.delete(c.id);
+      }
+      onChangeSelectedUserIds(next);
+    } else {
+      handleSelectAllFiltered();
+    }
+  }
+
+  function toggleUser(userId: string) {
+    const next = new Set(selectedUserIds);
+    if (next.has(userId)) {
+      next.delete(userId);
+    } else {
+      next.add(userId);
+    }
+    onChangeSelectedUserIds(next);
+  }
+
+  async function handleStartClick() {
+    if (!selectedPost) {
+      setError('ابتدا در مرحله دوم یک پیام از کانال انتخاب کنید.');
+      return;
+    }
+    if (selectedUserIds.size === 0) {
+      setError('حداقل یک چت شخصی را انتخاب کنید.');
+      return;
+    }
+    setError(null);
+    setStarting(true);
+    try {
+      await onStartForwarding({
+        delaySeconds,
+        jitterSeconds: 2,
+        dropAuthor,
+        silent,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در شروع فوروارد');
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  const estimatedMinutes = Math.max(
+    1,
+    Math.ceil((selectedUserIds.size * (delaySeconds + 1)) / 60)
+  );
+
+  return (
+    <div className="space-y-6">
+      <section className="rounded-xl border border-slate-200 bg-white p-6 md:p-8">
+        <div className="flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900">
+              چت‌های شخصی اکانت ({formatPersianNumber(chats.length)})
+            </h2>
+            <p className="mt-1.5 text-sm leading-6 text-slate-600">
+              فهرست تمام گفت‌وگوهای خصوصی یک‌به‌یک (اصلی و آرشیوشده) که تاکنون با این اکانت انجام شده است.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={fetchChats}
+            disabled={loading}
+            className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap self-start sm:self-auto"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            <span>{loading ? 'در حال دریافت...' : 'بروزرسانی چت‌ها'}</span>
+          </button>
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mt-5 flex flex-col gap-3 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={fetchChats}
+              disabled={loading}
+              className="shrink-0 rounded-md bg-rose-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-800 whitespace-nowrap"
+            >
+              تلاش مجدد
+            </button>
+          </div>
+        )}
+
+        <div className="mt-5 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
+            {(
+              [
+                ['humans', `کاربران واقعی (${formatPersianNumber(counts.humans)})`],
+                ['contacts', `مخاطبین (${formatPersianNumber(counts.contacts)})`],
+                ['archived', `آرشیو شده (${formatPersianNumber(counts.archived)})`],
+                ['all_with_bots', `همه با ربات‌ها (${formatPersianNumber(counts.all_with_bots)})`],
+              ] as [FilterSegment, string][]
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setFilterSegment(key)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap tabular-nums ${
+                  filterSegment === key
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={excludeDeleted}
+                onChange={(e) => setExcludeDeleted(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
+              />
+              <span>حذف اکانت‌های دیلیت‌شده</span>
+            </label>
+
+            <div className="relative min-w-[220px]">
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="جستجوی نام، یوزرنیم یا شماره..."
+                className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0284C7] focus:outline-none focus:ring-2 focus:ring-[#0284C7]/20"
+              />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums">
+            <span>
+              نمایش {formatPersianNumber(filteredChats.length)} چت
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-semibold text-slate-900">
+              {formatPersianNumber(selectedUserIds.size)} چت انتخاب‌شده برای ارسال
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSelectAllFiltered}
+              disabled={filteredChats.length === 0 || allFilteredSelected}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0369A1] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+            >
+              <CheckSquare className="h-3.5 w-3.5" />
+              <span>انتخاب همه ({formatPersianNumber(filteredChats.length)})</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleClearAll}
+              disabled={selectedUserIds.size === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+            >
+              <Square className="h-3.5 w-3.5" />
+              <span>لغو انتخاب همه</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-3 overflow-hidden rounded-lg border border-slate-200">
+          {loading ? (
+            <div className="flex flex-col items-center justify-center py-14 text-center">
+              <Loader2 className="h-7 w-7 animate-spin text-[#0284C7]" />
+              <p className="mt-3 text-sm font-medium text-slate-800">
+                در حال دریافت تمام چت‌های شخصی از تلگرام...
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                بسته به تعداد چت‌های اکانت شما، این کار ممکن است چند ثانیه زمان ببرد.
+              </p>
+            </div>
+          ) : filteredChats.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-12 text-center">
+              <Users className="h-8 w-8 text-slate-300" />
+              <p className="mt-2 text-sm font-medium text-slate-700">
+                {chats.length === 0
+                  ? 'چت شخصی دریافت نشد'
+                  : 'چت شخصی متناسب با این فیلتر پیدا نشد'}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                {chats.length === 0
+                  ? 'دکمه بروزرسانی چت‌ها را بزنید تا لیست دوباره از تلگرام خوانده شود.'
+                  : 'فیلتر جستجو یا دسته‌بندی بالا را تغییر دهید.'}
+              </p>
+              {chats.length === 0 && (
+                <button
+                  type="button"
+                  onClick={fetchChats}
+                  className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>دریافت مجدد چت‌ها</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="max-h-[420px] overflow-y-auto">
+              <table className="w-full border-collapse text-right text-sm">
+                <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
+                  <tr>
+                    <th className="w-12 px-3 py-2.5 text-center">
+                      <input
+                        ref={headerCheckboxRef}
+                        type="checkbox"
+                        checked={allFilteredSelected}
+                        onChange={handleToggleHeaderCheckbox}
+                        aria-label="انتخاب همه چت‌های نمایش‌داده‌شده"
+                        title="انتخاب همه"
+                        className="h-4 w-4 cursor-pointer rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
+                      />
+                    </th>
+                    <th className="px-3 py-2.5">نام چت / مخاطب</th>
+                    <th className="hidden px-3 py-2.5 sm:table-cell">نام کاربری</th>
+                    <th className="hidden px-3 py-2.5 md:table-cell">آخرین پیام</th>
+                    <th className="px-3 py-2.5 text-left">وضعیت</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredChats.map((chat) => {
+                    const checked = selectedUserIds.has(chat.id);
+                    return (
+                      <tr
+                        key={chat.id}
+                        onClick={() => toggleUser(chat.id)}
+                        className={`h-11 cursor-pointer transition-colors ${
+                          checked ? 'bg-[#0284C7]/[0.05]' : 'bg-white hover:bg-slate-50'
+                        }`}
+                      >
+                        <td
+                          className="px-3 py-2 text-center"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleUser(chat.id)}
+                            aria-label={`انتخاب ${chat.fullName}`}
+                            className="h-4 w-4 cursor-pointer rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
+                          />
+                        </td>
+                        <td className="max-w-[220px] truncate px-3 py-2 font-medium text-slate-900">
+                          {chat.fullName}
+                        </td>
+                        <td className="hidden px-3 py-2 font-mono text-xs text-slate-600 sm:table-cell">
+                          {chat.username ? (
+                            <span dir="ltr">@{chat.username}</span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="hidden px-3 py-2 text-xs text-slate-500 tabular-nums md:table-cell">
+                          {formatPersianDate(chat.lastMessageDate)}
+                        </td>
+                        <td className="px-3 py-2 text-left text-xs text-slate-500 whitespace-nowrap">
+                          {[
+                            chat.isBot ? 'ربات' : 'شخصی',
+                            chat.isContact ? 'مخاطب' : null,
+                            chat.isArchived ? 'آرشیو' : null,
+                            chat.isDeleted ? 'حذف‌شده' : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-6 md:p-8">
+        <h3 className="text-base font-bold text-slate-900">تنظیمات ایمنی و اجرای فوروارد</h3>
+        <p className="mt-1 text-xs leading-6 text-slate-500">
+          برای جلوگیری از محدودیت ارسال تلگرام (FloodWait)، بین هر ارسال چند ثانیه تاخیر تصادفی اعمال می‌شود.
+        </p>
+
+        <div className="mt-5 grid grid-cols-1 gap-6 border-b border-slate-200 pb-6 md:grid-cols-3">
+          <div>
+            <div className="flex items-center justify-between text-sm">
+              <label htmlFor="delay-range" className="font-medium text-slate-800">
+                فاصله بین هر فوروارد
+              </label>
+              <span className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                {formatPersianNumber(delaySeconds)} ثانیه
+              </span>
+            </div>
+            <input
+              id="delay-range"
+              type="range"
+              min={2}
+              max={20}
+              step={1}
+              value={delaySeconds}
+              onChange={(e) => setDelaySeconds(Number(e.target.value))}
+              className="mt-3 w-full accent-[#0284C7]"
+            />
+            <div className="mt-1 flex justify-between text-[11px] text-slate-400">
+              <span>سریع (۲ ثانیه)</span>
+              <span>ایمن‌تر (۱۰ تا ۲۰ ثانیه)</span>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <span className="block text-sm font-medium text-slate-800">نحوه نمایش منبع پیام</span>
+            <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+              <input
+                type="radio"
+                name="forward-mode"
+                checked={!dropAuthor}
+                onChange={() => setDropAuthor(false)}
+                className="h-4 w-4 text-[#0284C7] focus:ring-[#0284C7]"
+              />
+              <span>فوروارد رسمی (با نام کانال در بالای پیام)</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+              <input
+                type="radio"
+                name="forward-mode"
+                checked={dropAuthor}
+                onChange={() => setDropAuthor(true)}
+                className="h-4 w-4 text-[#0284C7] focus:ring-[#0284C7]"
+              />
+              <span>ارسال بدون برچسب «فوروارد شده از»</span>
+            </label>
+          </div>
+
+          <div className="space-y-3">
+            <span className="block text-sm font-medium text-slate-800">گزینه‌های اعلان</span>
+            <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={silent}
+                onChange={(e) => setSilent(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
+              />
+              <span>ارسال بی‌صدا (بدون زنگ اعلان برای مخاطب)</span>
+            </label>
+          </div>
+        </div>
+
+        <div className="mt-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="text-xs text-slate-600 tabular-nums">
+            {selectedPost ? (
+              <span>
+                پیام #{selectedPost.messageId} از «{selectedPost.channelTitle}» به{' '}
+                <strong className="text-slate-900">
+                  {formatPersianNumber(selectedUserIds.size)} چت شخصی
+                </strong>{' '}
+                (زمان تقریبی: حدود {formatPersianNumber(estimatedMinutes)} دقیقه)
+              </span>
+            ) : (
+              <span className="text-amber-700">
+                هنوز پیامی از کانال در مرحله ۲ انتخاب نشده است.
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleStartClick}
+            disabled={
+              starting ||
+              isJobActive ||
+              !selectedPost ||
+              selectedUserIds.size === 0 ||
+              selectedPost.noforwards
+            }
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#0284C7] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#0369A1] disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+          >
+            {starting ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Send className="h-4 w-4" />
+            )}
+            <span>
+              شروع فوروارد به {formatPersianNumber(selectedUserIds.size)} چت
+            </span>
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
