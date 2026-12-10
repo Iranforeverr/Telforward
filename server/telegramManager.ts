@@ -11,6 +11,7 @@ import type {
   ForwardingLogEntry,
   MediaKind,
   PrivateChatDialog,
+  PrivateChatsBatchResponse,
 } from '../shared/types.js';
 
 const {
@@ -20,7 +21,6 @@ const {
   password: passwordUtils,
   extensions,
   helpers,
-  utils,
 } = telegramPkg;
 const { StringSession } = sessions;
 const { Logger } = extensions;
@@ -34,6 +34,18 @@ interface CachedDialog {
 interface CachedChannel {
   entity: ApiNamespace.Channel | ApiNamespace.Chat;
   summary: ChannelSummary;
+}
+
+interface DialogScanState {
+  folderId: 0 | 1;
+  offsetDate: number;
+  offsetId: number;
+  offsetPeer: ApiNamespace.TypeInputPeer;
+  excludePinned: boolean;
+  lastCursor: string;
+  pagesInFolder: number;
+  scannedDialogs: number;
+  done: boolean;
 }
 
 interface ForwardingJobConfig {
@@ -57,6 +69,7 @@ interface SessionContext {
   authStage: 'awaiting_code' | 'awaiting_password' | 'connected';
   user?: AccountProfile;
   dialogsCache: Map<string, CachedDialog>;
+  dialogScan: DialogScanState | null;
   channelsCache: Map<string, CachedChannel>;
   sourceEntitiesCache: Map<string, ApiNamespace.TypeEntityLike>;
   job: ForwardingJobState | null;
@@ -248,6 +261,25 @@ class TelegramManager {
     return ctx;
   }
 
+  private async ensureClientConnected(ctx: SessionContext): Promise<void> {
+    if (!ctx.client.connected) {
+      await ctx.client.connect();
+    }
+  }
+
+  private peerToKey(peer: unknown): string {
+    if (!peer || typeof peer !== 'object') return '';
+    const p = peer as {
+      userId?: { toString(): string };
+      channelId?: { toString(): string };
+      chatId?: { toString(): string };
+    };
+    if (p.userId !== undefined) return `u:${p.userId.toString()}`;
+    if (p.channelId !== undefined) return `c:${p.channelId.toString()}`;
+    if (p.chatId !== undefined) return `g:${p.chatId.toString()}`;
+    return '';
+  }
+
   private createClient(sessionStr: string, apiId: number, apiHash: string): TelegramClientType {
     const silentLogger = new Logger('warn' as any);
     return new TelegramClient(new StringSession(sessionStr), apiId, apiHash, {
@@ -296,6 +328,7 @@ class TelegramManager {
         isCodeViaApp: result.isCodeViaApp,
         authStage: 'awaiting_code',
         dialogsCache: new Map(),
+        dialogScan: null,
         channelsCache: new Map(),
         sourceEntitiesCache: new Map(),
         job: null,
@@ -423,6 +456,7 @@ class TelegramManager {
         authStage: 'connected',
         user,
         dialogsCache: new Map(),
+        dialogScan: null,
         channelsCache: new Map(),
         sourceEntitiesCache: new Map(),
         job: null,
@@ -467,246 +501,302 @@ class TelegramManager {
     this.sessions.delete(token);
   }
 
-  private async fetchFolderDialogs(
-    ctx: SessionContext,
-    folderId: number,
-    seenUserIds: Set<string>,
-    chats: PrivateChatDialog[]
-  ): Promise<void> {
-    let offsetDate = 0;
-    let offsetId = 0;
-    let offsetPeer: ApiNamespace.TypeInputPeer = new Api.InputPeerEmpty();
-    let excludePinned = false;
-    let lastCursor = '';
-
-    for (let page = 0; page < 50; page++) {
-      let res: ApiNamespace.messages.TypeDialogs;
-      try {
-        res = await ctx.client.invoke(
-          new Api.messages.GetDialogs({
-            offsetDate,
-            offsetId,
-            offsetPeer,
-            limit: 100,
-            hash: helpers.returnBigInt(0),
-            excludePinned,
-            folderId,
-          })
-        );
-      } catch (err) {
-        const errCode = getTelegramErrorCode(err);
-        const floodMatch = errCode.match(/FLOOD_WAIT_(\d+)/);
-        const waitSecs =
-          (err as { seconds?: number })?.seconds ||
-          (floodMatch ? Number(floodMatch[1]) : 0);
-        if (waitSecs > 0 && waitSecs <= 12) {
-          await new Promise((r) => setTimeout(r, (waitSecs + 1) * 1000));
-          page--;
-          continue;
-        }
-        // If we already fetched chats in previous pages or main folder, don't discard them
-        if (chats.length > 0 || folderId === 1) {
-          break;
-        }
-        throw err;
-      }
-
-      if (res instanceof Api.messages.DialogsNotModified) {
-        break;
-      }
-
-      const rawDialogs = 'dialogs' in res ? res.dialogs : [];
-      const rawUsers = 'users' in res ? res.users : [];
-      const rawChats = 'chats' in res ? res.chats : [];
-      const rawMessages = 'messages' in res ? res.messages : [];
-
-      if (!rawDialogs || rawDialogs.length === 0) {
-        break;
-      }
-
-      const usersMap = new Map<string, ApiNamespace.User>();
-      for (const u of rawUsers) {
-        if (u instanceof Api.User || (u as { className?: string })?.className === 'User') {
-          const userObj = u as ApiNamespace.User;
-          usersMap.set(userObj.id.toString(), userObj);
-        }
-      }
-
-      const channelsMap = new Map<string, ApiNamespace.Channel | ApiNamespace.Chat>();
-      for (const c of rawChats) {
-        const cls = (c as { className?: string })?.className;
-        if (
-          c instanceof Api.Channel ||
-          c instanceof Api.Chat ||
-          cls === 'Channel' ||
-          cls === 'Chat'
-        ) {
-          const chatObj = c as ApiNamespace.Channel | ApiNamespace.Chat;
-          channelsMap.set(chatObj.id.toString(), chatObj);
-        }
-      }
-
-      // Map top messages by peer key + message id safely
-      const messagesMap = new Map<string, ApiNamespace.Message>();
-      for (const m of rawMessages) {
-        if (!m || !('id' in m)) continue;
-        const msgObj = m as ApiNamespace.Message;
-        const peerKey = msgObj.peerId ? utils.getPeerId(msgObj.peerId) : '';
-        messagesMap.set(`${peerKey}:${msgObj.id}`, msgObj);
-        messagesMap.set(`id:${msgObj.id}`, msgObj);
-      }
-
-      let lastDialogPeer: ApiNamespace.TypeInputPeer | null = null;
-      let lastDialogTopMsgId = 0;
-      let lastDialogDate = 0;
-
-      for (const d of rawDialogs) {
-        if (d instanceof Api.DialogFolder || (d as { className?: string })?.className === 'DialogFolder') {
-          continue;
-        }
-        if (!('peer' in d) || !d.peer) continue;
-
-        const dialogPeer = d.peer;
-        const topMsgId = d.topMessage || 0;
-        const peerKey = utils.getPeerId(dialogPeer);
-        const topMsg =
-          messagesMap.get(`${peerKey}:${topMsgId}`) ||
-          messagesMap.get(`id:${topMsgId}`);
-        const msgDate = topMsg && typeof topMsg.date === 'number' ? topMsg.date : 0;
-
-        // Track pagination cursor using the last dialog in the page
-        try {
-          if (dialogPeer instanceof Api.PeerUser || (dialogPeer as { className?: string }).className === 'PeerUser') {
-            const u = usersMap.get((dialogPeer as ApiNamespace.PeerUser).userId.toString());
-            if (u) {
-              lastDialogPeer = new Api.InputPeerUser({
-                userId: u.id,
-                accessHash: u.accessHash ?? helpers.returnBigInt(0),
-              });
-            }
-          } else if (dialogPeer instanceof Api.PeerChannel || (dialogPeer as { className?: string }).className === 'PeerChannel') {
-            const ch = channelsMap.get((dialogPeer as ApiNamespace.PeerChannel).channelId.toString());
-            if (ch && ch instanceof Api.Channel) {
-              lastDialogPeer = new Api.InputPeerChannel({
-                channelId: ch.id,
-                accessHash: ch.accessHash ?? helpers.returnBigInt(0),
-              });
-            }
-          } else if (dialogPeer instanceof Api.PeerChat || (dialogPeer as { className?: string }).className === 'PeerChat') {
-            lastDialogPeer = new Api.InputPeerChat({
-              chatId: (dialogPeer as ApiNamespace.PeerChat).chatId,
-            });
-          }
-        } catch {
-          // ignore entity cast issues for pagination fallback
-        }
-        if (topMsgId > 0) lastDialogTopMsgId = topMsgId;
-        if (msgDate > 0) lastDialogDate = msgDate;
-
-        // Extract private 1-on-1 user chats
-        if (
-          dialogPeer instanceof Api.PeerUser ||
-          (dialogPeer as { className?: string }).className === 'PeerUser'
-        ) {
-          const userIdStr = (dialogPeer as ApiNamespace.PeerUser).userId.toString();
-          if (seenUserIds.has(userIdStr)) continue;
-          const user = usersMap.get(userIdStr);
-          if (!user) continue;
-
-          // Always skip Saved Messages (self) and Telegram Service Notifications (777000 / support)
-          if (user.self || user.support || userIdStr === '777000') {
-            continue;
-          }
-
-          seenUserIds.add(userIdStr);
-
-          const fullName =
-            [user.firstName, user.lastName].filter(Boolean).join(' ').trim() ||
-            (user.deleted ? 'اکانت حذف‌شده' : user.username || `کاربر ${userIdStr}`);
-
-          const summary: PrivateChatDialog = {
-            id: userIdStr,
-            fullName,
-            username: user.username || null,
-            phone: user.phone || null,
-            isBot: Boolean(user.bot),
-            isDeleted: Boolean(user.deleted),
-            isContact: Boolean(user.contact),
-            isMutualContact: Boolean(user.mutualContact),
-            isArchived: folderId === 1 || d.folderId === 1,
-            lastMessageDate: msgDate,
-            lastMessagePreview: topMsg?.message
-              ? topMsg.message.slice(0, 80)
-              : topMsg?.media
-                ? '[رسانه]'
-                : '',
-          };
-
-          const inputPeer = new Api.InputPeerUser({
-            userId: user.id,
-            accessHash: user.accessHash ?? helpers.returnBigInt(0),
-          });
-
-          ctx.dialogsCache.set(userIdStr, { entity: user, inputPeer, summary });
-          chats.push(summary);
-        } else if (
-          dialogPeer instanceof Api.PeerChannel ||
-          (dialogPeer as { className?: string }).className === 'PeerChannel'
-        ) {
-          const chIdRaw = (dialogPeer as ApiNamespace.PeerChannel).channelId.toString();
-          const ch = channelsMap.get(chIdRaw);
-          if (ch && ch instanceof Api.Channel && !ch.megagroup) {
-            const idStr = `-100${ch.id.toString()}`;
-            if (!ctx.channelsCache.has(idStr)) {
-              ctx.channelsCache.set(idStr, {
-                entity: ch,
-                summary: {
-                  id: idStr,
-                  title: ch.title || 'کانال بدون نام',
-                  username: ch.username || null,
-                  participantsCount: ch.participantsCount ?? null,
-                },
-              });
-            }
-          }
-        }
-      }
-
-      const isSlice =
-        res instanceof Api.messages.DialogsSlice ||
-        (res as { className?: string })?.className === 'messages.DialogsSlice';
-      if (!isSlice || !lastDialogPeer || lastDialogDate === 0) {
-        break;
-      }
-
-      const nextCursor = `${lastDialogDate}:${lastDialogTopMsgId}`;
-      if (nextCursor === lastCursor) {
-        break;
-      }
-      lastCursor = nextCursor;
-      offsetDate = lastDialogDate;
-      offsetId = lastDialogTopMsgId;
-      offsetPeer = lastDialogPeer;
-      excludePinned = true;
-    }
+  private createInitialScanState(): DialogScanState {
+    return {
+      folderId: 0,
+      offsetDate: 0,
+      offsetId: 0,
+      offsetPeer: new Api.InputPeerEmpty(),
+      excludePinned: false,
+      lastCursor: '',
+      pagesInFolder: 0,
+      scannedDialogs: 0,
+      done: false,
+    };
   }
 
-  async getPrivateChats(token: string): Promise<PrivateChatDialog[]> {
+  async getPrivateChatsBatch(
+    token: string,
+    reset = false
+  ): Promise<PrivateChatsBatchResponse> {
     const ctx = this.requireConnected(token);
-    ctx.dialogsCache.clear();
-    ctx.channelsCache.clear();
+    await this.ensureClientConnected(ctx);
 
-    const chats: PrivateChatDialog[] = [];
-    const seenUserIds = new Set<string>();
+    if (reset || !ctx.dialogScan) {
+      ctx.dialogsCache.clear();
+      ctx.dialogScan = this.createInitialScanState();
+    }
+
+    const scan = ctx.dialogScan;
+    const MAX_PAGES_PER_BATCH = 3;
+    const MAX_PAGES_PER_FOLDER = 60;
+    let pagesFetchedThisBatch = 0;
 
     try {
-      // Folder 0 = main chat list, Folder 1 = archived chats
-      await this.fetchFolderDialogs(ctx, 0, seenUserIds, chats);
-      await this.fetchFolderDialogs(ctx, 1, seenUserIds, chats);
+      while (!scan.done && pagesFetchedThisBatch < MAX_PAGES_PER_BATCH) {
+        let res: ApiNamespace.messages.TypeDialogs;
+        try {
+          res = await ctx.client.invoke(
+            new Api.messages.GetDialogs({
+              offsetDate: scan.offsetDate,
+              offsetId: scan.offsetId,
+              offsetPeer: scan.offsetPeer,
+              limit: 100,
+              hash: helpers.returnBigInt(0),
+              excludePinned: scan.excludePinned,
+              folderId: scan.folderId,
+            })
+          );
+        } catch (err) {
+          const errCode = getTelegramErrorCode(err);
+          const floodMatch = errCode.match(/FLOOD_WAIT_(\d+)/);
+          const waitSecs =
+            (err as { seconds?: number })?.seconds ||
+            (floodMatch ? Number(floodMatch[1]) : 0);
+          if (waitSecs > 0 && waitSecs <= 5) {
+            await new Promise((r) => setTimeout(r, (waitSecs + 1) * 1000));
+            continue;
+          }
+          // If archived folder fails or we already collected chats, finish gracefully
+          if (scan.folderId === 1 || ctx.dialogsCache.size > 0) {
+            scan.done = true;
+            break;
+          }
+          throw err;
+        }
 
-      chats.sort((a, b) => b.lastMessageDate - a.lastMessageDate);
-      return chats;
+        pagesFetchedThisBatch++;
+        scan.pagesInFolder++;
+
+        const moveToNextFolderOrFinish = () => {
+          if (scan.folderId === 0) {
+            scan.folderId = 1;
+            scan.offsetDate = 0;
+            scan.offsetId = 0;
+            scan.offsetPeer = new Api.InputPeerEmpty();
+            scan.excludePinned = false;
+            scan.lastCursor = '';
+            scan.pagesInFolder = 0;
+          } else {
+            scan.done = true;
+          }
+        };
+
+        if (res instanceof Api.messages.DialogsNotModified) {
+          moveToNextFolderOrFinish();
+          continue;
+        }
+
+        const rawDialogs = 'dialogs' in res && Array.isArray(res.dialogs) ? res.dialogs : [];
+        const rawUsers = 'users' in res && Array.isArray(res.users) ? res.users : [];
+        const rawChats = 'chats' in res && Array.isArray(res.chats) ? res.chats : [];
+        const rawMessages = 'messages' in res && Array.isArray(res.messages) ? res.messages : [];
+
+        if (rawDialogs.length === 0) {
+          moveToNextFolderOrFinish();
+          continue;
+        }
+
+        const usersMap = new Map<string, ApiNamespace.User>();
+        for (const u of rawUsers) {
+          if (u instanceof Api.User || (u as { className?: string })?.className === 'User') {
+            const userObj = u as ApiNamespace.User;
+            usersMap.set(userObj.id.toString(), userObj);
+          }
+        }
+
+        const channelsMap = new Map<string, ApiNamespace.Channel | ApiNamespace.Chat>();
+        for (const c of rawChats) {
+          const cls = (c as { className?: string })?.className;
+          if (
+            c instanceof Api.Channel ||
+            c instanceof Api.Chat ||
+            cls === 'Channel' ||
+            cls === 'Chat'
+          ) {
+            const chatObj = c as ApiNamespace.Channel | ApiNamespace.Chat;
+            channelsMap.set(chatObj.id.toString(), chatObj);
+          }
+        }
+
+        const messagesMap = new Map<string, ApiNamespace.Message>();
+        for (const m of rawMessages) {
+          if (!m || typeof m !== 'object' || !('id' in m)) continue;
+          const msgObj = m as ApiNamespace.Message;
+          const pKey = this.peerToKey(msgObj.peerId);
+          if (pKey) {
+            messagesMap.set(`${pKey}:${msgObj.id}`, msgObj);
+          }
+          messagesMap.set(`id:${msgObj.id}`, msgObj);
+        }
+
+        let lastDialogPeer: ApiNamespace.TypeInputPeer | null = null;
+        let lastDialogTopMsgId = 0;
+        let lastDialogDate = 0;
+
+        for (const d of rawDialogs) {
+          if (
+            !d ||
+            d instanceof Api.DialogFolder ||
+            (d as { className?: string })?.className === 'DialogFolder'
+          ) {
+            continue;
+          }
+          if (!('peer' in d) || !d.peer) continue;
+
+          scan.scannedDialogs++;
+          const dialogPeer = d.peer;
+          const topMsgId = d.topMessage || 0;
+          const pKey = this.peerToKey(dialogPeer);
+          const topMsg =
+            (pKey ? messagesMap.get(`${pKey}:${topMsgId}`) : undefined) ||
+            messagesMap.get(`id:${topMsgId}`);
+          const msgDate = topMsg && typeof topMsg.date === 'number' ? topMsg.date : 0;
+
+          try {
+            if (
+              dialogPeer instanceof Api.PeerUser ||
+              (dialogPeer as { className?: string }).className === 'PeerUser'
+            ) {
+              const u = usersMap.get((dialogPeer as ApiNamespace.PeerUser).userId.toString());
+              if (u) {
+                lastDialogPeer = new Api.InputPeerUser({
+                  userId: u.id,
+                  accessHash: u.accessHash ?? helpers.returnBigInt(0),
+                });
+              }
+            } else if (
+              dialogPeer instanceof Api.PeerChannel ||
+              (dialogPeer as { className?: string }).className === 'PeerChannel'
+            ) {
+              const ch = channelsMap.get((dialogPeer as ApiNamespace.PeerChannel).channelId.toString());
+              if (ch && (ch instanceof Api.Channel || (ch as { className?: string }).className === 'Channel')) {
+                const chObj = ch as ApiNamespace.Channel;
+                lastDialogPeer = new Api.InputPeerChannel({
+                  channelId: chObj.id,
+                  accessHash: chObj.accessHash ?? helpers.returnBigInt(0),
+                });
+              }
+            } else if (
+              dialogPeer instanceof Api.PeerChat ||
+              (dialogPeer as { className?: string }).className === 'PeerChat'
+            ) {
+              lastDialogPeer = new Api.InputPeerChat({
+                chatId: (dialogPeer as ApiNamespace.PeerChat).chatId,
+              });
+            }
+          } catch {
+            // ignore cursor cast errors
+          }
+          if (topMsgId > 0) lastDialogTopMsgId = topMsgId;
+          if (msgDate > 0) lastDialogDate = msgDate;
+
+          // Collect 1-on-1 private chats
+          if (
+            dialogPeer instanceof Api.PeerUser ||
+            (dialogPeer as { className?: string }).className === 'PeerUser'
+          ) {
+            const userIdStr = (dialogPeer as ApiNamespace.PeerUser).userId.toString();
+            const user = usersMap.get(userIdStr);
+            if (!user) continue;
+
+            // Skip Saved Messages (self) and Telegram Service Notifications (777000 / support)
+            if (user.self || user.support || userIdStr === '777000') {
+              continue;
+            }
+
+            if (!ctx.dialogsCache.has(userIdStr)) {
+              const fullName =
+                [user.firstName, user.lastName].filter(Boolean).join(' ').trim() ||
+                (user.deleted ? 'اکانت حذف‌شده' : user.username || `کاربر ${userIdStr}`);
+
+              const summary: PrivateChatDialog = {
+                id: userIdStr,
+                fullName,
+                username: user.username || null,
+                phone: user.phone || null,
+                isBot: Boolean(user.bot),
+                isDeleted: Boolean(user.deleted),
+                isContact: Boolean(user.contact),
+                isMutualContact: Boolean(user.mutualContact),
+                isArchived: scan.folderId === 1 || d.folderId === 1,
+                lastMessageDate: msgDate,
+                lastMessagePreview: topMsg?.message
+                  ? topMsg.message.slice(0, 80)
+                  : topMsg?.media
+                    ? '[رسانه]'
+                    : '',
+              };
+
+              const inputPeer = new Api.InputPeerUser({
+                userId: user.id,
+                accessHash: user.accessHash ?? helpers.returnBigInt(0),
+              });
+
+              ctx.dialogsCache.set(userIdStr, { entity: user, inputPeer, summary });
+            }
+          } else if (
+            dialogPeer instanceof Api.PeerChannel ||
+            (dialogPeer as { className?: string }).className === 'PeerChannel'
+          ) {
+            const chIdRaw = (dialogPeer as ApiNamespace.PeerChannel).channelId.toString();
+            const ch = channelsMap.get(chIdRaw);
+            if (
+              ch &&
+              (ch instanceof Api.Channel || (ch as { className?: string }).className === 'Channel') &&
+              !(ch as ApiNamespace.Channel).megagroup
+            ) {
+              const chObj = ch as ApiNamespace.Channel;
+              const idStr = `-100${chObj.id.toString()}`;
+              if (!ctx.channelsCache.has(idStr)) {
+                ctx.channelsCache.set(idStr, {
+                  entity: chObj,
+                  summary: {
+                    id: idStr,
+                    title: chObj.title || 'کانال بدون نام',
+                    username: chObj.username || null,
+                    participantsCount: chObj.participantsCount ?? null,
+                  },
+                });
+              }
+            }
+          }
+        }
+
+        const isSlice =
+          res instanceof Api.messages.DialogsSlice ||
+          (res as { className?: string })?.className === 'messages.DialogsSlice';
+        const nextCursor = `${lastDialogDate}:${lastDialogTopMsgId}`;
+
+        if (
+          !isSlice ||
+          !lastDialogPeer ||
+          lastDialogDate === 0 ||
+          nextCursor === scan.lastCursor ||
+          scan.pagesInFolder >= MAX_PAGES_PER_FOLDER
+        ) {
+          moveToNextFolderOrFinish();
+        } else {
+          scan.lastCursor = nextCursor;
+          scan.offsetDate = lastDialogDate;
+          scan.offsetId = lastDialogTopMsgId;
+          scan.offsetPeer = lastDialogPeer;
+          scan.excludePinned = true;
+        }
+      }
+
+      const chats = Array.from(ctx.dialogsCache.values())
+        .map((c) => c.summary)
+        .sort((a, b) => b.lastMessageDate - a.lastMessageDate);
+
+      return {
+        chats,
+        hasMore: !scan.done,
+        scannedDialogs: scan.scannedDialogs,
+        phase: scan.done ? 'done' : scan.folderId === 0 ? 'main' : 'archived',
+      };
     } catch (err) {
+      console.error('[TelegramManager] getPrivateChatsBatch error:', err);
       throw new Error(translateTelegramError(err));
     }
   }
@@ -714,7 +804,7 @@ class TelegramManager {
   async getChannels(token: string): Promise<ChannelSummary[]> {
     const ctx = this.requireConnected(token);
     if (ctx.channelsCache.size === 0) {
-      await this.getPrivateChats(token);
+      await this.getPrivateChatsBatch(token, false);
     }
     return Array.from(ctx.channelsCache.values()).map((c) => c.summary);
   }

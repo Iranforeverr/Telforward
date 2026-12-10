@@ -202,9 +202,33 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-[1320px] px-6 py-8">
+      <main className="mx-auto max-w-[1320px] px-4 py-6 sm:px-6 md:py-8">
+        {/* Compact mobile step switcher */}
+        <div className="mb-5 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:hidden">
+          {navItems.map((item, idx) => {
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                disabled={!item.enabled}
+                onClick={() => setActiveTab(item.id)}
+                className={`rounded-lg border px-3 py-2.5 text-center text-xs font-semibold transition-colors whitespace-nowrap ${
+                  isActive
+                    ? 'border-[#0284C7] bg-[#0284C7] text-white'
+                    : item.enabled
+                      ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'cursor-not-allowed border-slate-200 bg-slate-50 text-slate-400'
+                }`}
+              >
+                {idx + 1}. {item.label}
+              </button>
+            );
+          })}
+        </div>
+
         <div className="flex flex-col gap-8 lg:flex-row lg:items-start">
-          <aside className="w-full shrink-0 lg:w-[280px]">
+          <aside className="hidden w-full shrink-0 lg:block lg:w-[280px]">
             <div className="rounded-xl border border-slate-200 bg-white">
               <div className="border-b border-slate-200 px-5 py-4">
                 <h1 className="text-sm font-bold text-slate-900">مراحل فوروارد گروهی</h1>

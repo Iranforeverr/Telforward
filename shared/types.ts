@@ -27,6 +27,13 @@ export interface PrivateChatDialog {
   lastMessagePreview: string;
 }
 
+export interface PrivateChatsBatchResponse {
+  chats: PrivateChatDialog[];
+  hasMore: boolean;
+  scannedDialogs: number;
+  phase: 'main' | 'archived' | 'done';
+}
+
 export interface ChannelSummary {
   id: string;
   title: string;

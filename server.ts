@@ -7,7 +7,7 @@ import { telegramManager } from './server/telegramManager.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 function extractBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
@@ -111,8 +111,9 @@ async function startServer() {
   app.get('/api/dialogs/private', requireBearer, async (req, res) => {
     try {
       const token = (req as Request & { sessionToken: string }).sessionToken;
-      const chats = await telegramManager.getPrivateChats(token);
-      res.json({ chats });
+      const reset = req.query.reset === '1' || req.query.reset === 'true';
+      const batch = await telegramManager.getPrivateChatsBatch(token, reset);
+      res.json(batch);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'خطا در دریافت چت‌های شخصی' });
     }

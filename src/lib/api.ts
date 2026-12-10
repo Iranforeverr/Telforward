@@ -3,7 +3,7 @@ import type {
   ChannelMessagePreview,
   ChannelSummary,
   ForwardingJobState,
-  PrivateChatDialog,
+  PrivateChatsBatchResponse,
 } from '../../shared/types';
 
 async function requestJson<T>(
@@ -69,8 +69,12 @@ export const telegramApi = {
   disconnect: (token: string) =>
     requestJson<{ ok: boolean }>('/api/auth/disconnect', { method: 'POST' }, token),
 
-  getPrivateChats: (token: string) =>
-    requestJson<{ chats: PrivateChatDialog[] }>('/api/dialogs/private', {}, token),
+  getPrivateChats: (token: string, reset = false) =>
+    requestJson<PrivateChatsBatchResponse>(
+      `/api/dialogs/private${reset ? '?reset=1' : ''}`,
+      {},
+      token
+    ),
 
   getChannels: (token: string) =>
     requestJson<{ channels: ChannelSummary[] }>('/api/channels', {}, token),

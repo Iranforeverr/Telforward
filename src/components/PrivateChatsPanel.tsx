@@ -46,6 +46,9 @@ export function PrivateChatsPanel({
   isJobActive,
 }: PrivateChatsPanelProps) {
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [scannedDialogs, setScannedDialogs] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -58,34 +61,71 @@ export function PrivateChatsPanel({
   const [silent, setSilent] = useState(false);
 
   const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
+  const stopScanRef = useRef(false);
+  const userTouchedSelectionRef = useRef(false);
 
-  async function fetchChats() {
-    setLoading(true);
+  async function runProgressiveFetch(reset: boolean) {
+    stopScanRef.current = false;
     setError(null);
+    if (reset || chats.length === 0) {
+      setLoading(true);
+    } else {
+      setLoadingMore(true);
+    }
+
+    let firstBatch = true;
+    let shouldReset = reset;
+
     try {
-      const res = await telegramApi.getPrivateChats(token);
-      onChatsLoaded(res.chats);
-      if (!chatsLoaded) {
-        const defaultIds = new Set(
-          res.chats
-            .filter((c) => !c.isBot && !c.isDeleted)
-            .map((c) => c.id)
-        );
-        onChangeSelectedUserIds(defaultIds);
+      while (!stopScanRef.current) {
+        const batch = await telegramApi.getPrivateChats(token, shouldReset);
+        shouldReset = false;
+
+        setScannedDialogs(batch.scannedDialogs);
+        setHasMore(batch.hasMore);
+        onChatsLoaded(batch.chats);
+
+        if (firstBatch) {
+          setLoading(false);
+          firstBatch = false;
+        }
+
+        // Keep selection synced automatically during initial load unless user manually changed checkboxes
+        if (!userTouchedSelectionRef.current) {
+          const humansNonDeleted = batch.chats.filter((c) => !c.isBot && !c.isDeleted);
+          if (humansNonDeleted.length > 0) {
+            onChangeSelectedUserIds(new Set(humansNonDeleted.map((c) => c.id)));
+          } else if (batch.chats.length > 0 && !batch.hasMore) {
+            // Account has only bots or deleted chats: switch filter so user actually sees them!
+            setFilterSegment('all_with_bots');
+            setExcludeDeleted(false);
+            onChangeSelectedUserIds(new Set(batch.chats.map((c) => c.id)));
+          }
+        }
+
+        if (!batch.hasMore) {
+          break;
+        }
+
+        setLoadingMore(true);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خطا در دریافت چت‌های شخصی');
     } finally {
       setLoading(false);
+      setLoadingMore(false);
     }
   }
 
   useEffect(() => {
     if (!chatsLoaded) {
-      fetchChats();
+      runProgressiveFetch(false);
     }
+    return () => {
+      stopScanRef.current = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatsLoaded]);
+  }, []);
 
   const counts = useMemo(() => {
     const base = excludeDeleted ? chats.filter((c) => !c.isDeleted) : chats;
@@ -136,6 +176,7 @@ export function PrivateChatsPanel({
   }, [someFilteredSelected]);
 
   function handleSelectAllFiltered() {
+    userTouchedSelectionRef.current = true;
     const next = new Set(selectedUserIds);
     for (const c of filteredChats) {
       next.add(c.id);
@@ -144,10 +185,12 @@ export function PrivateChatsPanel({
   }
 
   function handleClearAll() {
+    userTouchedSelectionRef.current = true;
     onChangeSelectedUserIds(new Set());
   }
 
   function handleToggleHeaderCheckbox() {
+    userTouchedSelectionRef.current = true;
     if (allFilteredSelected) {
       const next = new Set(selectedUserIds);
       for (const c of filteredChats) {
@@ -160,6 +203,7 @@ export function PrivateChatsPanel({
   }
 
   function toggleUser(userId: string) {
+    userTouchedSelectionRef.current = true;
     const next = new Set(selectedUserIds);
     if (next.has(userId)) {
       next.delete(userId);
@@ -201,27 +245,65 @@ export function PrivateChatsPanel({
 
   return (
     <div className="space-y-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-6 md:p-8">
-        <div className="flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-center sm:justify-between">
+      <section className="rounded-xl border border-slate-200 bg-white p-5 md:p-8">
+        <div className="flex flex-col gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h2 className="text-xl font-bold text-slate-900">
               چت‌های شخصی اکانت ({formatPersianNumber(chats.length)})
             </h2>
             <p className="mt-1.5 text-sm leading-6 text-slate-600">
-              فهرست تمام گفت‌وگوهای خصوصی یک‌به‌یک (اصلی و آرشیوشده) که تاکنون با این اکانت انجام شده است.
+              فهرست تمام گفت‌وگوهای خصوصی یک‌به‌یک (اصلی و آرشیوشده) اکانت شما. چت‌های مورد نظر را تیک بزنید یا همه را انتخاب کنید.
             </p>
           </div>
 
           <button
             type="button"
-            onClick={fetchChats}
-            disabled={loading}
-            className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap self-start sm:self-auto"
+            onClick={() => {
+              userTouchedSelectionRef.current = false;
+              runProgressiveFetch(true);
+            }}
+            disabled={loading || loadingMore}
+            className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap self-start sm:self-auto"
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            <span>{loading ? 'در حال دریافت...' : 'بروزرسانی چت‌ها'}</span>
+            <RefreshCw className={`h-4 w-4 ${loading || loadingMore ? 'animate-spin' : ''}`} />
+            <span>{loading || loadingMore ? 'در حال دریافت...' : 'بروزرسانی کامل چت‌ها'}</span>
           </button>
         </div>
+
+        {loadingMore && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-sky-200 bg-sky-50 px-4 py-2.5 text-xs text-sky-900">
+            <div className="flex items-center gap-2">
+              <Loader2 className="h-4 w-4 animate-spin text-[#0284C7] shrink-0" />
+              <span className="tabular-nums">
+                در حال دریافت چت‌های قدیمی‌تر... تا الان{' '}
+                <strong>{formatPersianNumber(chats.length)}</strong> چت شخصی از میان{' '}
+                <strong>{formatPersianNumber(scannedDialogs)}</strong> گفتگو پیدا شده است.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                stopScanRef.current = true;
+              }}
+              className="rounded-md border border-sky-300 bg-white px-3 py-1 text-xs font-medium text-sky-800 hover:bg-sky-100 whitespace-nowrap"
+            >
+              توقف بارگذاری بیشتر
+            </button>
+          </div>
+        )}
+
+        {!loading && !loadingMore && hasMore && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-700">
+            <span>هنوز چت‌های قدیمی‌تری در اکانت شما باقی مانده است.</span>
+            <button
+              type="button"
+              onClick={() => runProgressiveFetch(false)}
+              className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+            >
+              ادامه دریافت چت‌های قدیمی‌تر
+            </button>
+          </div>
+        )}
 
         {error && (
           <div
@@ -231,8 +313,8 @@ export function PrivateChatsPanel({
             <span>{error}</span>
             <button
               type="button"
-              onClick={fetchChats}
-              disabled={loading}
+              onClick={() => runProgressiveFetch(true)}
+              disabled={loading || loadingMore}
               className="shrink-0 rounded-md bg-rose-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-800 whitespace-nowrap"
             >
               تلاش مجدد
@@ -305,64 +387,76 @@ export function PrivateChatsPanel({
               type="button"
               onClick={handleSelectAllFiltered}
               disabled={filteredChats.length === 0 || allFilteredSelected}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0369A1] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0284C7] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0369A1] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
             >
-              <CheckSquare className="h-3.5 w-3.5" />
+              <CheckSquare className="h-4 w-4" />
               <span>انتخاب همه ({formatPersianNumber(filteredChats.length)})</span>
             </button>
             <button
               type="button"
               onClick={handleClearAll}
               disabled={selectedUserIds.size === 0}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
             >
-              <Square className="h-3.5 w-3.5" />
+              <Square className="h-4 w-4" />
               <span>لغو انتخاب همه</span>
             </button>
           </div>
         </div>
 
         <div className="mt-3 overflow-hidden rounded-lg border border-slate-200">
-          {loading ? (
+          {loading && chats.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-14 text-center">
               <Loader2 className="h-7 w-7 animate-spin text-[#0284C7]" />
               <p className="mt-3 text-sm font-medium text-slate-800">
-                در حال دریافت تمام چت‌های شخصی از تلگرام...
+                در حال دریافت چت‌های شخصی از تلگرام...
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                بسته به تعداد چت‌های اکانت شما، این کار ممکن است چند ثانیه زمان ببرد.
+                اولین دسته چت‌ها طی چند ثانیه نمایش داده می‌شود.
               </p>
             </div>
           ) : filteredChats.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-12 text-center">
+            <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
               <Users className="h-8 w-8 text-slate-300" />
               <p className="mt-2 text-sm font-medium text-slate-700">
                 {chats.length === 0
-                  ? 'چت شخصی دریافت نشد'
+                  ? 'هنوز چت شخصی پیدا نشد'
                   : 'چت شخصی متناسب با این فیلتر پیدا نشد'}
               </p>
               <p className="mt-1 text-xs text-slate-500">
                 {chats.length === 0
-                  ? 'دکمه بروزرسانی چت‌ها را بزنید تا لیست دوباره از تلگرام خوانده شود.'
-                  : 'فیلتر جستجو یا دسته‌بندی بالا را تغییر دهید.'}
+                  ? `تعداد کل گفتگوهای بررسی‌شده: ${formatPersianNumber(scannedDialogs)} مورد. دکمه زیر را برای بررسی مجدد بزنید.`
+                  : 'می‌توانید تب «همه با ربات‌ها» را انتخاب کنید یا متن جستجو را پاک کنید.'}
               </p>
-              {chats.length === 0 && (
+              {chats.length === 0 ? (
                 <button
                   type="button"
-                  onClick={fetchChats}
+                  onClick={() => runProgressiveFetch(true)}
                   className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1]"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   <span>دریافت مجدد چت‌ها</span>
                 </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilterSegment('all_with_bots');
+                    setExcludeDeleted(false);
+                    setSearchQuery('');
+                  }}
+                  className="mt-4 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  نمایش همه چت‌ها بدون فیلتر
+                </button>
               )}
             </div>
           ) : (
-            <div className="max-h-[420px] overflow-y-auto">
+            <div className="max-h-[440px] overflow-y-auto">
               <table className="w-full border-collapse text-right text-sm">
                 <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
                   <tr>
-                    <th className="w-12 px-3 py-2.5 text-center">
+                    <th className="w-12 px-3 py-3 text-center">
                       <input
                         ref={headerCheckboxRef}
                         type="checkbox"
@@ -370,13 +464,13 @@ export function PrivateChatsPanel({
                         onChange={handleToggleHeaderCheckbox}
                         aria-label="انتخاب همه چت‌های نمایش‌داده‌شده"
                         title="انتخاب همه"
-                        className="h-4 w-4 cursor-pointer rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
+                        className="h-5 w-5 cursor-pointer rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
                       />
                     </th>
-                    <th className="px-3 py-2.5">نام چت / مخاطب</th>
-                    <th className="hidden px-3 py-2.5 sm:table-cell">نام کاربری</th>
-                    <th className="hidden px-3 py-2.5 md:table-cell">آخرین پیام</th>
-                    <th className="px-3 py-2.5 text-left">وضعیت</th>
+                    <th className="px-3 py-3">نام چت / مخاطب</th>
+                    <th className="hidden px-3 py-3 sm:table-cell">نام کاربری</th>
+                    <th className="hidden px-3 py-3 md:table-cell">آخرین پیام</th>
+                    <th className="px-3 py-3 text-left">وضعیت</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -386,12 +480,12 @@ export function PrivateChatsPanel({
                       <tr
                         key={chat.id}
                         onClick={() => toggleUser(chat.id)}
-                        className={`h-11 cursor-pointer transition-colors ${
-                          checked ? 'bg-[#0284C7]/[0.05]' : 'bg-white hover:bg-slate-50'
+                        className={`h-12 cursor-pointer transition-colors ${
+                          checked ? 'bg-[#0284C7]/[0.06]' : 'bg-white hover:bg-slate-50'
                         }`}
                       >
                         <td
-                          className="px-3 py-2 text-center"
+                          className="px-3 py-2.5 text-center"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <input
@@ -399,23 +493,30 @@ export function PrivateChatsPanel({
                             checked={checked}
                             onChange={() => toggleUser(chat.id)}
                             aria-label={`انتخاب ${chat.fullName}`}
-                            className="h-4 w-4 cursor-pointer rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
+                            className="h-5 w-5 cursor-pointer rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
                           />
                         </td>
-                        <td className="max-w-[220px] truncate px-3 py-2 font-medium text-slate-900">
-                          {chat.fullName}
+                        <td className="max-w-[200px] px-3 py-2.5">
+                          <div className="truncate font-medium text-slate-900">
+                            {chat.fullName}
+                          </div>
+                          {chat.username && (
+                            <div dir="ltr" className="truncate font-mono text-[11px] text-slate-500 sm:hidden">
+                              @{chat.username}
+                            </div>
+                          )}
                         </td>
-                        <td className="hidden px-3 py-2 font-mono text-xs text-slate-600 sm:table-cell">
+                        <td className="hidden px-3 py-2.5 font-mono text-xs text-slate-600 sm:table-cell">
                           {chat.username ? (
                             <span dir="ltr">@{chat.username}</span>
                           ) : (
                             <span className="text-slate-400">—</span>
                           )}
                         </td>
-                        <td className="hidden px-3 py-2 text-xs text-slate-500 tabular-nums md:table-cell">
+                        <td className="hidden px-3 py-2.5 text-xs text-slate-500 tabular-nums md:table-cell">
                           {formatPersianDate(chat.lastMessageDate)}
                         </td>
-                        <td className="px-3 py-2 text-left text-xs text-slate-500 whitespace-nowrap">
+                        <td className="px-3 py-2.5 text-left text-xs text-slate-500 whitespace-nowrap">
                           {[
                             chat.isBot ? 'ربات' : 'شخصی',
                             chat.isContact ? 'مخاطب' : null,
@@ -435,7 +536,7 @@ export function PrivateChatsPanel({
         </div>
       </section>
 
-      <section className="rounded-xl border border-slate-200 bg-white p-6 md:p-8">
+      <section className="rounded-xl border border-slate-200 bg-white p-5 md:p-8">
         <h3 className="text-base font-bold text-slate-900">تنظیمات ایمنی و اجرای فوروارد</h3>
         <p className="mt-1 text-xs leading-6 text-slate-500">
           برای جلوگیری از محدودیت ارسال تلگرام (FloodWait)، بین هر ارسال چند ثانیه تاخیر تصادفی اعمال می‌شود.
