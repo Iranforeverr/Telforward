@@ -61,6 +61,7 @@ export default function App() {
   async function handleStartForwarding(config: {
     delaySeconds: number;
     jitterSeconds: number;
+    targetDurationHours: number | null;
     dropAuthor: boolean;
     silent: boolean;
   }) {
@@ -71,6 +72,7 @@ export default function App() {
       targetUserIds: Array.from(selectedUserIds),
       delaySeconds: config.delaySeconds,
       jitterSeconds: config.jitterSeconds,
+      targetDurationHours: config.targetDurationHours,
       dropAuthor: config.dropAuthor,
       silent: config.silent,
     });
@@ -86,6 +88,7 @@ export default function App() {
       targetUserIds: failedUserIds,
       delaySeconds: job.delaySeconds,
       jitterSeconds: 2,
+      targetDurationHours: null,
       dropAuthor: job.dropAuthor,
       silent: job.silent,
     });

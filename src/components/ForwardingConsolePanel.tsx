@@ -9,7 +9,12 @@ import {
   Square,
 } from 'lucide-react';
 import type { DeliveryStatus, ForwardingJobState } from '../../shared/types';
-import { formatPersianDate, formatPersianNumber } from '../lib/formatters';
+import {
+  formatPersianDate,
+  formatPersianDecimal,
+  formatPersianDuration,
+  formatPersianNumber,
+} from '../lib/formatters';
 
 interface ForwardingConsolePanelProps {
   job: ForwardingJobState | null;
@@ -103,6 +108,25 @@ export function ForwardingConsolePanel({
         <div>
           <h2 className="text-xl font-bold text-slate-900">مانیتورینگ و گزارش زنده ارسال</h2>
           <p className="mt-1.5 text-sm font-medium text-slate-700">{renderJobStatusText()}</p>
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
+            <span>
+              {job.targetDurationHours
+                ? `زمان‌بندی: پخش در ${formatPersianDecimal(job.targetDurationHours)} ساعت`
+                : 'زمان‌بندی: فاصله دستی'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              فاصله متوسط: {formatPersianDecimal(job.delaySeconds)} ثانیه
+            </span>
+            {pendingCount > 0 && !isFinished && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  باقی‌مانده تقریبی: {formatPersianDuration(pendingCount * job.delaySeconds)}
+                </span>
+              </>
+            )}
+          </div>
           {job.currentRecipientName && isRunning && (
             <p className="mt-1 text-xs text-slate-500">
               مخاطب فعلی: <span className="font-semibold text-slate-800">{job.currentRecipientName}</span>

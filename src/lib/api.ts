@@ -104,6 +104,7 @@ export const telegramApi = {
       targetUserIds: string[];
       delaySeconds: number;
       jitterSeconds: number;
+      targetDurationHours?: number | null;
       dropAuthor: boolean;
       silent: boolean;
     }

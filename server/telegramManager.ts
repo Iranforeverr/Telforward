@@ -54,6 +54,7 @@ interface ForwardingJobConfig {
   targetUserIds: string[];
   delaySeconds: number;
   jitterSeconds: number;
+  targetDurationHours?: number | null;
   dropAuthor: boolean;
   silent: boolean;
 }
@@ -1038,11 +1039,19 @@ class TelegramManager {
     return ctx.job;
   }
 
-  private async interruptibleSleep(ctx: SessionContext, ms: number): Promise<boolean> {
+  private async interruptibleSleep(
+    ctx: SessionContext,
+    ms: number,
+    respectPause = false
+  ): Promise<boolean> {
     const step = 250;
     let elapsed = 0;
     while (elapsed < ms) {
       if (ctx.jobAbortFlag) return false;
+      if (respectPause && ctx.jobPaused) {
+        await new Promise((r) => setTimeout(r, step));
+        continue;
+      }
       await new Promise((r) => setTimeout(r, Math.min(step, ms - elapsed)));
       elapsed += step;
     }
@@ -1088,9 +1097,6 @@ class TelegramManager {
       throw new Error('حداقل یک چت شخصی را برای ارسال انتخاب کنید.');
     }
 
-    const delaySeconds = Math.min(120, Math.max(1, Number(config.delaySeconds) || 4));
-    const jitterSeconds = Math.min(10, Math.max(0, Number(config.jitterSeconds) || 2));
-
     const recipients: CachedDialog[] = [];
     for (const uid of uniqueTargetIds) {
       const found = ctx.dialogsCache.get(String(uid));
@@ -1098,6 +1104,29 @@ class TelegramManager {
     }
     if (recipients.length === 0) {
       throw new Error('چت‌های انتخاب‌شده در لیست چت‌های شخصی یافت نشدند. لطفاً لیست را بروزرسانی کنید.');
+    }
+
+    const rawDurationHours =
+      config.targetDurationHours !== undefined && config.targetDurationHours !== null
+        ? Number(config.targetDurationHours)
+        : null;
+    const targetDurationHours =
+      rawDurationHours !== null && Number.isFinite(rawDurationHours) && rawDurationHours > 0
+        ? Math.min(72, Math.max(0.5, rawDurationHours))
+        : null;
+
+    let delaySeconds: number;
+    let jitterSeconds: number;
+
+    if (targetDurationHours !== null) {
+      const intervals = Math.max(1, recipients.length - 1);
+      const computed = (targetDurationHours * 3600) / intervals;
+      delaySeconds = Math.min(3600, Math.max(2, Number(computed.toFixed(2))));
+      // Organic ±15% jitter capped between 0.5s and 20s so average duration stays on target
+      jitterSeconds = Math.min(20, Math.max(0.5, Number((delaySeconds * 0.15).toFixed(2))));
+    } else {
+      delaySeconds = Math.min(3600, Math.max(2, Number(config.delaySeconds) || 4));
+      jitterSeconds = Math.min(30, Math.max(0, Number(config.jitterSeconds) || 2));
     }
 
     const initialLogs: ForwardingLogEntry[] = recipients.map((r) => ({
@@ -1122,6 +1151,7 @@ class TelegramManager {
       startedAt: Date.now(),
       finishedAt: null,
       delaySeconds,
+      targetDurationHours,
       dropAuthor: Boolean(config.dropAuthor),
       silent: Boolean(config.silent),
       logs: initialLogs,
@@ -1194,9 +1224,17 @@ class TelegramManager {
         this.broadcastJobState(ctx);
 
         if (i < recipients.length - 1 && !ctx.jobAbortFlag) {
-          const jitterMs = jitterSeconds > 0 ? Math.floor(Math.random() * jitterSeconds * 1000) : 0;
-          const waitMs = delaySeconds * 1000 + jitterMs;
-          const ok = await this.interruptibleSleep(ctx, waitMs);
+          let waitMs: number;
+          if (targetDurationHours !== null) {
+            // Centered ±jitter around delaySeconds so total finish time matches targetDurationHours
+            const centeredOffset = (Math.random() * 2 - 1) * jitterSeconds * 1000;
+            waitMs = Math.max(1500, Math.round(delaySeconds * 1000 + centeredOffset));
+          } else {
+            const jitterMs =
+              jitterSeconds > 0 ? Math.floor(Math.random() * jitterSeconds * 1000) : 0;
+            waitMs = Math.round(delaySeconds * 1000 + jitterMs);
+          }
+          const ok = await this.interruptibleSleep(ctx, waitMs, true);
           if (!ok) break;
         }
       }

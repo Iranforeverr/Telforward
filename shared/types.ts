@@ -99,6 +99,7 @@ export interface ForwardingJobState {
   startedAt: number | null;
   finishedAt: number | null;
   delaySeconds: number;
+  targetDurationHours: number | null;
   dropAuthor: boolean;
   silent: boolean;
   logs: ForwardingLogEntry[];

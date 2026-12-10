@@ -13,7 +13,12 @@ import type {
   PrivateChatDialog,
 } from '../../shared/types';
 import { telegramApi } from '../lib/api';
-import { formatPersianDate, formatPersianNumber } from '../lib/formatters';
+import {
+  formatPersianDate,
+  formatPersianDecimal,
+  formatPersianDuration,
+  formatPersianNumber,
+} from '../lib/formatters';
 
 interface PrivateChatsPanelProps {
   token: string;
@@ -26,6 +31,7 @@ interface PrivateChatsPanelProps {
   onStartForwarding: (config: {
     delaySeconds: number;
     jitterSeconds: number;
+    targetDurationHours: number | null;
     dropAuthor: boolean;
     silent: boolean;
   }) => Promise<void>;
@@ -33,6 +39,9 @@ interface PrivateChatsPanelProps {
 }
 
 type FilterSegment = 'humans' | 'contacts' | 'archived' | 'all_with_bots';
+type PacingMode = 'duration' | 'manual';
+
+const DURATION_PRESETS = [3, 6, 12, 18, 24, 48] as const;
 
 export function PrivateChatsPanel({
   token,
@@ -56,7 +65,9 @@ export function PrivateChatsPanel({
   const [excludeDeleted, setExcludeDeleted] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
 
-  const [delaySeconds, setDelaySeconds] = useState(4);
+  const [pacingMode, setPacingMode] = useState<PacingMode>('duration');
+  const [durationHours, setDurationHours] = useState<number>(12);
+  const [delaySeconds, setDelaySeconds] = useState(10);
   const [dropAuthor, setDropAuthor] = useState(false);
   const [silent, setSilent] = useState(false);
 
@@ -213,6 +224,27 @@ export function PrivateChatsPanel({
     onChangeSelectedUserIds(next);
   }
 
+  const computedDelaySeconds = useMemo(() => {
+    if (pacingMode === 'manual') return delaySeconds;
+    const count = Math.max(2, selectedUserIds.size);
+    const raw = (Math.max(1, durationHours) * 3600) / (count - 1);
+    return Math.min(3600, Math.max(2, Number(raw.toFixed(1))));
+  }, [pacingMode, delaySeconds, durationHours, selectedUserIds.size]);
+
+  const estimatedTotalSeconds = useMemo(() => {
+    if (selectedUserIds.size <= 1) return 0;
+    const intervals = selectedUserIds.size - 1;
+    if (pacingMode === 'duration') {
+      return Math.round(intervals * computedDelaySeconds);
+    }
+    return Math.round(intervals * (delaySeconds + 1));
+  }, [pacingMode, computedDelaySeconds, delaySeconds, selectedUserIds.size]);
+
+  const chatsPerHour = useMemo(() => {
+    if (computedDelaySeconds <= 0) return 0;
+    return Math.max(1, Math.round(3600 / computedDelaySeconds));
+  }, [computedDelaySeconds]);
+
   async function handleStartClick() {
     if (!selectedPost) {
       setError('ابتدا در مرحله دوم یک پیام از کانال انتخاب کنید.');
@@ -226,8 +258,9 @@ export function PrivateChatsPanel({
     setStarting(true);
     try {
       await onStartForwarding({
-        delaySeconds,
+        delaySeconds: pacingMode === 'duration' ? computedDelaySeconds : delaySeconds,
         jitterSeconds: 2,
+        targetDurationHours: pacingMode === 'duration' ? durationHours : null,
         dropAuthor,
         silent,
       });
@@ -237,11 +270,6 @@ export function PrivateChatsPanel({
       setStarting(false);
     }
   }
-
-  const estimatedMinutes = Math.max(
-    1,
-    Math.ceil((selectedUserIds.size * (delaySeconds + 1)) / 60)
-  );
 
   return (
     <div className="space-y-6">
@@ -537,72 +565,171 @@ export function PrivateChatsPanel({
       </section>
 
       <section className="rounded-xl border border-slate-200 bg-white p-5 md:p-8">
-        <h3 className="text-base font-bold text-slate-900">تنظیمات ایمنی و اجرای فوروارد</h3>
-        <p className="mt-1 text-xs leading-6 text-slate-500">
-          برای جلوگیری از محدودیت ارسال تلگرام (FloodWait)، بین هر ارسال چند ثانیه تاخیر تصادفی اعمال می‌شود.
-        </p>
-
-        <div className="mt-5 grid grid-cols-1 gap-6 border-b border-slate-200 pb-6 md:grid-cols-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <div className="flex items-center justify-between text-sm">
-              <label htmlFor="delay-range" className="font-medium text-slate-800">
-                فاصله بین هر فوروارد
+            <h3 className="text-base font-bold text-slate-900">تنظیمات زمان‌بندی و ایمنی ارسال</h3>
+            <p className="mt-1 text-xs leading-6 text-slate-500">
+              ارسال را در طول چند ساعت پخش کنید تا سرعت به‌صورت خودکار ایمن و طبیعی تنظیم شود.
+            </p>
+          </div>
+
+          <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => setPacingMode('duration')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                pacingMode === 'duration'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              پخش در چند ساعت
+            </button>
+            <button
+              type="button"
+              onClick={() => setPacingMode('manual')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                pacingMode === 'manual'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              تاخیر دستی (ثانیه)
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-5 border-b border-slate-200 pb-6">
+          {pacingMode === 'duration' ? (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-2">
+                {DURATION_PRESETS.map((hrs) => {
+                  const active = durationHours === hrs;
+                  return (
+                    <button
+                      key={hrs}
+                      type="button"
+                      onClick={() => setDurationHours(hrs)}
+                      className={`rounded-lg border px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
+                        active
+                          ? 'border-[#0284C7] bg-[#0284C7] text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      ارسال در {formatPersianNumber(hrs)} ساعت
+                    </button>
+                  );
+                })}
+
+                <div className="flex items-center gap-2 pr-1">
+                  <label htmlFor="custom-hours" className="text-xs text-slate-600 whitespace-nowrap">
+                    دلخواه:
+                  </label>
+                  <input
+                    id="custom-hours"
+                    type="number"
+                    min={1}
+                    max={72}
+                    step={1}
+                    dir="ltr"
+                    value={durationHours}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 1 && v <= 72) {
+                        setDurationHours(Math.round(v));
+                      }
+                    }}
+                    className="w-20 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-center font-mono text-xs text-slate-900 focus:border-[#0284C7] focus:outline-none focus:ring-2 focus:ring-[#0284C7]/20"
+                  />
+                  <span className="text-xs text-slate-500">ساعت</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 tabular-nums">
+                <span>
+                  فاصله خودکار بین هر چت:{' '}
+                  <strong className="text-slate-900">
+                    {formatPersianDecimal(computedDelaySeconds)} ثانیه
+                  </strong>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  سرعت متوسط:{' '}
+                  <strong className="text-slate-900">
+                    حدود {formatPersianNumber(chatsPerHour)} چت در ساعت
+                  </strong>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  نوسان تصادفی طبیعی برای جلوگیری از الگوی رباتی فعال است
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div className="max-w-md">
+              <div className="flex items-center justify-between text-sm">
+                <label htmlFor="delay-range" className="font-medium text-slate-800">
+                  فاصله بین هر فوروارد
+                </label>
+                <span className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                  {formatPersianNumber(delaySeconds)} ثانیه
+                </span>
+              </div>
+              <input
+                id="delay-range"
+                type="range"
+                min={2}
+                max={60}
+                step={1}
+                value={delaySeconds}
+                onChange={(e) => setDelaySeconds(Number(e.target.value))}
+                className="mt-3 w-full accent-[#0284C7]"
+              />
+              <div className="mt-1 flex justify-between text-[11px] text-slate-400">
+                <span>سریع (۲ ثانیه)</span>
+                <span>ایمن (۱۰ تا ۲۰ ثانیه)</span>
+                <span>بسیار آرام (۶۰ ثانیه)</span>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-2">
+            <div className="space-y-3">
+              <span className="block text-sm font-medium text-slate-800">نحوه نمایش منبع پیام</span>
+              <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+                <input
+                  type="radio"
+                  name="forward-mode"
+                  checked={!dropAuthor}
+                  onChange={() => setDropAuthor(false)}
+                  className="h-4 w-4 text-[#0284C7] focus:ring-[#0284C7]"
+                />
+                <span>فوروارد رسمی (با نام کانال در بالای پیام)</span>
               </label>
-              <span className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
-                {formatPersianNumber(delaySeconds)} ثانیه
-              </span>
+              <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+                <input
+                  type="radio"
+                  name="forward-mode"
+                  checked={dropAuthor}
+                  onChange={() => setDropAuthor(true)}
+                  className="h-4 w-4 text-[#0284C7] focus:ring-[#0284C7]"
+                />
+                <span>ارسال بدون برچسب «فوروارد شده از»</span>
+              </label>
             </div>
-            <input
-              id="delay-range"
-              type="range"
-              min={2}
-              max={20}
-              step={1}
-              value={delaySeconds}
-              onChange={(e) => setDelaySeconds(Number(e.target.value))}
-              className="mt-3 w-full accent-[#0284C7]"
-            />
-            <div className="mt-1 flex justify-between text-[11px] text-slate-400">
-              <span>سریع (۲ ثانیه)</span>
-              <span>ایمن‌تر (۱۰ تا ۲۰ ثانیه)</span>
+
+            <div className="space-y-3">
+              <span className="block text-sm font-medium text-slate-800">گزینه‌های اعلان</span>
+              <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={silent}
+                  onChange={(e) => setSilent(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
+                />
+                <span>ارسال بی‌صدا (بدون زنگ اعلان برای مخاطب)</span>
+              </label>
             </div>
-          </div>
-
-          <div className="space-y-3">
-            <span className="block text-sm font-medium text-slate-800">نحوه نمایش منبع پیام</span>
-            <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
-              <input
-                type="radio"
-                name="forward-mode"
-                checked={!dropAuthor}
-                onChange={() => setDropAuthor(false)}
-                className="h-4 w-4 text-[#0284C7] focus:ring-[#0284C7]"
-              />
-              <span>فوروارد رسمی (با نام کانال در بالای پیام)</span>
-            </label>
-            <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
-              <input
-                type="radio"
-                name="forward-mode"
-                checked={dropAuthor}
-                onChange={() => setDropAuthor(true)}
-                className="h-4 w-4 text-[#0284C7] focus:ring-[#0284C7]"
-              />
-              <span>ارسال بدون برچسب «فوروارد شده از»</span>
-            </label>
-          </div>
-
-          <div className="space-y-3">
-            <span className="block text-sm font-medium text-slate-800">گزینه‌های اعلان</span>
-            <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
-              <input
-                type="checkbox"
-                checked={silent}
-                onChange={(e) => setSilent(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
-              />
-              <span>ارسال بی‌صدا (بدون زنگ اعلان برای مخاطب)</span>
-            </label>
           </div>
         </div>
 
@@ -614,7 +741,11 @@ export function PrivateChatsPanel({
                 <strong className="text-slate-900">
                   {formatPersianNumber(selectedUserIds.size)} چت شخصی
                 </strong>{' '}
-                (زمان تقریبی: حدود {formatPersianNumber(estimatedMinutes)} دقیقه)
+                (مدت زمان کل: حدود{' '}
+                <strong className="text-slate-900">
+                  {formatPersianDuration(estimatedTotalSeconds)}
+                </strong>
+                )
               </span>
             ) : (
               <span className="text-amber-700">
