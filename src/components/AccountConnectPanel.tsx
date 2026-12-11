@@ -10,18 +10,26 @@ import {
   Phone,
   ShieldCheck,
 } from 'lucide-react';
-import type { AccountProfile, AuthStage } from '../../shared/types';
+import type {
+  AccountProfile,
+  AuthStage,
+  ForwardingJobState,
+} from '../../shared/types';
 import { telegramApi } from '../lib/api';
+import { formatPersianNumber } from '../lib/formatters';
 
 interface AccountConnectPanelProps {
   token: string | null;
   authStage: AuthStage;
   user: AccountProfile | null;
+  activeJob?: ForwardingJobState | null;
+  jobHistoryCount?: number;
   onSessionToken: (token: string | null) => void;
   onAuthStage: (stage: AuthStage) => void;
   onUserLoaded: (user: AccountProfile | null) => void;
   onOpenApiGuide: () => void;
   onProceedNext: () => void;
+  onGoToConsole?: () => void;
 }
 
 type LoginMode = 'phone' | 'session';
@@ -30,11 +38,14 @@ export function AccountConnectPanel({
   token,
   authStage,
   user,
+  activeJob = null,
+  jobHistoryCount = 0,
   onSessionToken,
   onAuthStage,
   onUserLoaded,
   onOpenApiGuide,
   onProceedNext,
+  onGoToConsole,
 }: AccountConnectPanelProps) {
   const [loginMode, setLoginMode] = useState<LoginMode>('phone');
   const [apiId, setApiId] = useState('');
@@ -216,6 +227,50 @@ export function AccountConnectPanel({
             </button>
           </div>
         </div>
+
+        {activeJob && onGoToConsole && (
+          <div className="mt-6 flex flex-col gap-3 rounded-lg border border-sky-200 bg-sky-50 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="text-xs leading-6 text-sky-950 tabular-nums">
+              <p className="text-sm font-bold text-slate-900">
+                یک عملیات فوروارد برای این اکانت در حال اجراست
+              </p>
+              <p className="mt-0.5 text-slate-700">
+                کانال «{activeJob.sourceChannelTitle}» · ارسال موفق:{' '}
+                <strong>{formatPersianNumber(activeJob.sent)}</strong>
+                {(activeJob.alreadySent || 0) > 0 && (
+                  <>
+                    {' '}
+                    · قبلاً ارسال‌شده:{' '}
+                    <strong>{formatPersianNumber(activeJob.alreadySent || 0)}</strong>
+                  </>
+                )}{' '}
+                از کل <strong>{formatPersianNumber(activeJob.total)}</strong> چت
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onGoToConsole}
+              className="shrink-0 rounded-lg bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] whitespace-nowrap"
+            >
+              مشاهده و کنترل عملیات فعال
+            </button>
+          </div>
+        )}
+
+        {!activeJob && jobHistoryCount > 0 && onGoToConsole && (
+          <div className="mt-6 flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <span className="text-xs text-slate-700 tabular-nums">
+              تعداد <strong>{formatPersianNumber(jobHistoryCount)}</strong> درخواست فوروارد قبلی برای این اکانت ذخیره شده است و می‌توانید باقی‌مانده آن‌ها را ادامه دهید.
+            </span>
+            <button
+              type="button"
+              onClick={onGoToConsole}
+              className="shrink-0 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+            >
+              مشاهده و ادامه درخواست‌های قبلی
+            </button>
+          </div>
+        )}
 
         <div className="mt-6 space-y-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

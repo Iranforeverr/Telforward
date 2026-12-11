@@ -2,7 +2,9 @@ import type {
   AccountProfile,
   ChannelMessagePreview,
   ChannelSummary,
+  DeliveryScanState,
   ForwardingJobState,
+  ForwardingJobSummary,
   PrivateChatsBatchResponse,
 } from '../../shared/types';
 
@@ -107,6 +109,9 @@ export const telegramApi = {
       targetDurationHours?: number | null;
       dropAuthor: boolean;
       silent: boolean;
+      skipAlreadyDelivered?: boolean;
+      postTextSnippet?: string;
+      postDate?: number;
     }
   ) =>
     requestJson<{ job: ForwardingJobState }>(
@@ -138,6 +143,67 @@ export const telegramApi = {
 
   getForwardStatus: (token: string) =>
     requestJson<{ job: ForwardingJobState | null }>('/api/forward/status', {}, token),
+
+  getForwardJobs: (token: string) =>
+    requestJson<{ activeJob: ForwardingJobState | null; jobs: ForwardingJobSummary[] }>(
+      '/api/forward/jobs',
+      {},
+      token
+    ),
+
+  getForwardJobById: (token: string, jobId: string) =>
+    requestJson<{ job: ForwardingJobState }>(
+      `/api/forward/jobs/${encodeURIComponent(jobId)}`,
+      {},
+      token
+    ),
+
+  resumeRemainingJob: (
+    token: string,
+    jobId: string,
+    payload: {
+      targetDurationHours?: number | null;
+      delaySeconds?: number;
+      dropAuthor?: boolean;
+      silent?: boolean;
+      skipAlreadyDelivered?: boolean;
+    }
+  ) =>
+    requestJson<{ job: ForwardingJobState }>(
+      `/api/forward/jobs/${encodeURIComponent(jobId)}/resume-remaining`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
+  startDeliveryScan: (
+    token: string,
+    payload: {
+      sourceKey: string;
+      messageIds: number[];
+      targetUserIds: string[];
+      postDate?: number;
+      postTextSnippet?: string;
+    }
+  ) =>
+    requestJson<{ scan: DeliveryScanState }>(
+      '/api/forward/scan/start',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
+  stopDeliveryScan: (token: string) =>
+    requestJson<{ scan: DeliveryScanState }>(
+      '/api/forward/scan/stop',
+      { method: 'POST' },
+      token
+    ),
+
+  getDeliveryScanStatus: (token: string) =>
+    requestJson<{ scan: DeliveryScanState | null }>(
+      '/api/forward/scan/status',
+      {},
+      token
+    ),
 };
 
 export function subscribeForwardEvents(
@@ -187,6 +253,60 @@ export function subscribeForwardEvents(
     } catch (err) {
       if (!controller.signal.aborted && onError) {
         onError(err instanceof Error ? err : new Error('خطا در دریافت گزارش زنده'));
+      }
+    }
+  })();
+
+  return () => controller.abort();
+}
+
+export function subscribeDeliveryScanEvents(
+  token: string,
+  onState: (scan: DeliveryScanState) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const controller = new AbortController();
+
+  (async () => {
+    try {
+      const response = await fetch('/api/forward/scan/events', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        throw new Error('اتصال به جریان بررسی زنده برقرار نشد.');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() || '';
+        for (const chunk of events) {
+          const line = chunk
+            .split('\n')
+            .find((l) => l.startsWith('data: '));
+          if (line) {
+            try {
+              const parsed = JSON.parse(line.slice(6)) as DeliveryScanState;
+              onState(parsed);
+            } catch {
+              // ignore malformed frame
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (!controller.signal.aborted && onError) {
+        onError(err instanceof Error ? err : new Error('خطا در دریافت وضعیت بررسی'));
       }
     }
   })();

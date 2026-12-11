@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CheckCheck,
   CheckSquare,
+  Clock,
   Loader2,
   RefreshCw,
+  ScanSearch,
   Search,
   Send,
   Square,
@@ -10,9 +13,10 @@ import {
 } from 'lucide-react';
 import type {
   ChannelMessagePreview,
+  DeliveryScanState,
   PrivateChatDialog,
 } from '../../shared/types';
-import { telegramApi } from '../lib/api';
+import { subscribeDeliveryScanEvents, telegramApi } from '../lib/api';
 import {
   formatPersianDate,
   formatPersianDecimal,
@@ -34,11 +38,18 @@ interface PrivateChatsPanelProps {
     targetDurationHours: number | null;
     dropAuthor: boolean;
     silent: boolean;
+    skipAlreadyDelivered: boolean;
   }) => Promise<void>;
   isJobActive: boolean;
 }
 
-type FilterSegment = 'humans' | 'contacts' | 'archived' | 'all_with_bots';
+type FilterSegment =
+  | 'humans'
+  | 'contacts'
+  | 'archived'
+  | 'all_with_bots'
+  | 'not_sent'
+  | 'already_sent';
 type PacingMode = 'duration' | 'manual';
 
 const DURATION_PRESETS = [3, 6, 12, 18, 24, 48] as const;
@@ -70,6 +81,11 @@ export function PrivateChatsPanel({
   const [delaySeconds, setDelaySeconds] = useState(10);
   const [dropAuthor, setDropAuthor] = useState(false);
   const [silent, setSilent] = useState(false);
+  const [skipAlreadyDelivered, setSkipAlreadyDelivered] = useState(true);
+
+  const [scan, setScan] = useState<DeliveryScanState | null>(null);
+  const [scanBusy, setScanBusy] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
 
   const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
   const stopScanRef = useRef(false);
@@ -138,6 +154,49 @@ export function PrivateChatsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    telegramApi
+      .getDeliveryScanStatus(token)
+      .then((res) => {
+        if (res.scan) setScan(res.scan);
+      })
+      .catch(() => {});
+
+    const unsubscribe = subscribeDeliveryScanEvents(token, (nextScan) => {
+      setScan(nextScan);
+    });
+    return unsubscribe;
+  }, [token]);
+
+  const activeScanForPost = useMemo(() => {
+    if (!scan || !selectedPost) return null;
+    if (
+      scan.sourceChannelId === selectedPost.channelId &&
+      scan.messageIds.includes(selectedPost.messageId)
+    ) {
+      return scan;
+    }
+    return null;
+  }, [scan, selectedPost]);
+
+  const notSentSet = useMemo(
+    () => new Set(activeScanForPost?.notSentIds || []),
+    [activeScanForPost]
+  );
+  const alreadySentSet = useMemo(
+    () => new Set(activeScanForPost?.alreadySentIds || []),
+    [activeScanForPost]
+  );
+  const scanErrorSet = useMemo(
+    () => new Set(activeScanForPost?.errorIds || []),
+    [activeScanForPost]
+  );
+
+  const isScanning = Boolean(
+    activeScanForPost &&
+      (activeScanForPost.status === 'running' || activeScanForPost.status === 'flood_wait')
+  );
+
   const counts = useMemo(() => {
     const base = excludeDeleted ? chats.filter((c) => !c.isDeleted) : chats;
     return {
@@ -145,16 +204,24 @@ export function PrivateChatsPanel({
       contacts: base.filter((c) => c.isContact && !c.isBot).length,
       archived: base.filter((c) => c.isArchived).length,
       all_with_bots: base.length,
+      not_sent: activeScanForPost ? activeScanForPost.notSentIds.length : 0,
+      already_sent: activeScanForPost ? activeScanForPost.alreadySentIds.length : 0,
     };
-  }, [chats, excludeDeleted]);
+  }, [chats, excludeDeleted, activeScanForPost]);
 
   const filteredChats = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return chats.filter((chat) => {
-      if (excludeDeleted && chat.isDeleted) return false;
-      if (filterSegment === 'humans' && chat.isBot) return false;
-      if (filterSegment === 'contacts' && (!chat.isContact || chat.isBot)) return false;
-      if (filterSegment === 'archived' && !chat.isArchived) return false;
+      if (filterSegment === 'not_sent') {
+        if (!notSentSet.has(chat.id)) return false;
+      } else if (filterSegment === 'already_sent') {
+        if (!alreadySentSet.has(chat.id)) return false;
+      } else {
+        if (excludeDeleted && chat.isDeleted) return false;
+        if (filterSegment === 'humans' && chat.isBot) return false;
+        if (filterSegment === 'contacts' && (!chat.isContact || chat.isBot)) return false;
+        if (filterSegment === 'archived' && !chat.isArchived) return false;
+      }
 
       if (q) {
         const hay = [
@@ -169,7 +236,7 @@ export function PrivateChatsPanel({
       }
       return true;
     });
-  }, [chats, excludeDeleted, filterSegment, searchQuery]);
+  }, [chats, excludeDeleted, filterSegment, searchQuery, notSentSet, alreadySentSet]);
 
   const filteredSelectedCount = useMemo(() => {
     return filteredChats.filter((c) => selectedUserIds.has(c.id)).length;
@@ -245,6 +312,56 @@ export function PrivateChatsPanel({
     return Math.max(1, Math.round(3600 / computedDelaySeconds));
   }, [computedDelaySeconds]);
 
+  async function handleStartScan() {
+    if (!selectedPost) {
+      setScanError('ابتدا در مرحله دوم یک پیام از کانال انتخاب کنید.');
+      return;
+    }
+    const targetIds =
+      selectedUserIds.size > 0
+        ? Array.from(selectedUserIds)
+        : filteredChats.map((c) => c.id);
+    if (targetIds.length === 0) {
+      setScanError('چتی برای بررسی انتخاب نشده است.');
+      return;
+    }
+    setScanError(null);
+    setScanBusy(true);
+    try {
+      const res = await telegramApi.startDeliveryScan(token, {
+        sourceKey: selectedPost.sourceKey,
+        messageIds: selectedPost.albumMessageIds,
+        targetUserIds: targetIds,
+        postDate: selectedPost.date,
+        postTextSnippet: selectedPost.text.slice(0, 140),
+      });
+      setScan(res.scan);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'خطا در شروع بررسی');
+    } finally {
+      setScanBusy(false);
+    }
+  }
+
+  async function handleStopScan() {
+    setScanBusy(true);
+    try {
+      const res = await telegramApi.stopDeliveryScan(token);
+      setScan(res.scan);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'خطا در توقف بررسی');
+    } finally {
+      setScanBusy(false);
+    }
+  }
+
+  function handleSelectOnlyNotSent() {
+    if (!activeScanForPost) return;
+    userTouchedSelectionRef.current = true;
+    onChangeSelectedUserIds(new Set(activeScanForPost.notSentIds));
+    setFilterSegment('not_sent');
+  }
+
   async function handleStartClick() {
     if (!selectedPost) {
       setError('ابتدا در مرحله دوم یک پیام از کانال انتخاب کنید.');
@@ -263,6 +380,7 @@ export function PrivateChatsPanel({
         targetDurationHours: pacingMode === 'duration' ? durationHours : null,
         dropAuthor,
         silent,
+        skipAlreadyDelivered,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خطا در شروع فوروارد');
@@ -273,6 +391,198 @@ export function PrivateChatsPanel({
 
   return (
     <div className="space-y-6">
+      {selectedPost && chats.length > 0 && (
+        <section className="rounded-xl border border-slate-200 bg-white p-5 md:p-6">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
+                <ScanSearch className="h-5 w-5 text-[#0284C7] shrink-0" />
+                <span>بررسی دقیق قبل از ارسال: برای چند نفر نفرستاده‌ایم؟</span>
+              </h3>
+              <p className="mt-1 text-xs leading-6 text-slate-600">
+                بدون ارسال هیچ پیامی، مشخص می‌کند از بین{' '}
+                <strong className="tabular-nums text-slate-900">
+                  {formatPersianNumber(
+                    selectedUserIds.size > 0 ? selectedUserIds.size : filteredChats.length
+                  )}
+                </strong>{' '}
+                چت انتخابی چند نفر پیام #{selectedPost.messageId} از «{selectedPost.channelTitle}» را قبلاً دریافت کرده‌اند و چند نفر هنوز نگرفته‌اند.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isScanning ? (
+                <button
+                  type="button"
+                  onClick={handleStopScan}
+                  disabled={scanBusy}
+                  className="inline-flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                >
+                  <Square className="h-3.5 w-3.5" />
+                  <span>توقف بررسی</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleStartScan}
+                  disabled={scanBusy || loading || loadingMore || isJobActive}
+                  className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                >
+                  {scanBusy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ScanSearch className="h-4 w-4" />
+                  )}
+                  <span>
+                    {activeScanForPost
+                      ? 'بررسی مجدد ارسال‌نشده‌ها'
+                      : 'تشخیص و شمارش ارسال‌نشده‌ها'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {scanError && (
+            <div
+              role="alert"
+              className="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800"
+            >
+              {scanError}
+            </div>
+          )}
+
+          {activeScanForPost && (
+            <div className="mt-5 border-t border-slate-200 pt-5">
+              {activeScanForPost.status === 'flood_wait' && (
+                <div className="mb-4 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 tabular-nums">
+                  <Clock className="h-4 w-4 shrink-0 text-amber-600" />
+                  <span>
+                    مکث موقت تلگرام هنگام بررسی — ادامه خودکار تا{' '}
+                    <strong>{formatPersianNumber(activeScanForPost.floodWaitSeconds)}</strong>{' '}
+                    ثانیه دیگر...
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 px-4 py-3">
+                  <span className="text-xs font-medium text-emerald-800">
+                    ارسال نشده (هنوز نگرفته‌اند)
+                  </span>
+                  <p className="mt-1 text-2xl font-bold text-emerald-700 tabular-nums">
+                    {formatPersianNumber(activeScanForPost.notSentIds.length)}
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-sky-200 bg-sky-50/60 px-4 py-3">
+                  <span className="text-xs font-medium text-sky-900">
+                    قبلاً دریافت کرده‌اند
+                  </span>
+                  <p className="mt-1 text-2xl font-bold text-[#0284C7] tabular-nums">
+                    {formatPersianNumber(activeScanForPost.alreadySentIds.length)}
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
+                  <span className="text-xs text-slate-600">بررسی شده</span>
+                  <p className="mt-1 text-2xl font-bold text-slate-900 tabular-nums">
+                    {formatPersianNumber(activeScanForPost.checked)}{' '}
+                    <span className="text-sm font-medium text-slate-500">
+                      از {formatPersianNumber(activeScanForPost.total)}
+                    </span>
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
+                  <span className="text-xs text-slate-600">خطای بررسی</span>
+                  <p className="mt-1 text-2xl font-bold text-slate-700 tabular-nums">
+                    {formatPersianNumber(activeScanForPost.errorIds.length)}
+                  </p>
+                </div>
+              </div>
+
+              {isScanning && (
+                <div className="mt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
+                    <span className="flex items-center gap-2">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0284C7]" />
+                      <span>
+                        در حال بررسی چت‌ها...
+                        {activeScanForPost.currentRecipientName
+                          ? ` (${activeScanForPost.currentRecipientName})`
+                          : ''}
+                      </span>
+                    </span>
+                    <span className="font-semibold text-slate-900">
+                      {formatPersianNumber(
+                        activeScanForPost.total > 0
+                          ? Math.round((activeScanForPost.checked / activeScanForPost.total) * 100)
+                          : 0
+                      )}
+                      ٪
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                    <div
+                      className="h-full rounded-full bg-[#0284C7] transition-all duration-300"
+                      style={{
+                        width: `${
+                          activeScanForPost.total > 0
+                            ? Math.round((activeScanForPost.checked / activeScanForPost.total) * 100)
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {!isScanning && (
+                <div className="mt-4 flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-xs leading-6 text-slate-700 tabular-nums">
+                    {activeScanForPost.status === 'completed' ? 'بررسی کامل شد: ' : 'بررسی متوقف شد: '}
+                    برای{' '}
+                    <strong className="text-emerald-700">
+                      {formatPersianNumber(activeScanForPost.notSentIds.length)} نفر
+                    </strong>{' '}
+                    هنوز این پیام ارسال نشده است و{' '}
+                    <strong className="text-[#0284C7]">
+                      {formatPersianNumber(activeScanForPost.alreadySentIds.length)} نفر
+                    </strong>{' '}
+                    قبلاً آن را دریافت کرده‌اند.
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {activeScanForPost.notSentIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleSelectOnlyNotSent}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] whitespace-nowrap"
+                      >
+                        <CheckSquare className="h-4 w-4" />
+                        <span>
+                          انتخاب فقط {formatPersianNumber(activeScanForPost.notSentIds.length)} نفر ارسال‌نشده
+                        </span>
+                      </button>
+                    )}
+                    {activeScanForPost.alreadySentIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setFilterSegment('already_sent')}
+                        className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                      >
+                        مشاهده قبلاً دریافت‌کرده‌ها ({formatPersianNumber(activeScanForPost.alreadySentIds.length)})
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       <section className="rounded-xl border border-slate-200 bg-white p-5 md:p-8">
         <div className="flex flex-col gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between">
           <div>
@@ -358,6 +668,12 @@ export function PrivateChatsPanel({
                 ['contacts', `مخاطبین (${formatPersianNumber(counts.contacts)})`],
                 ['archived', `آرشیو شده (${formatPersianNumber(counts.archived)})`],
                 ['all_with_bots', `همه با ربات‌ها (${formatPersianNumber(counts.all_with_bots)})`],
+                ...(activeScanForPost
+                  ? ([
+                      ['not_sent', `ارسال نشده (${formatPersianNumber(counts.not_sent)})`],
+                      ['already_sent', `قبلاً دریافت کرده (${formatPersianNumber(counts.already_sent)})`],
+                    ] as [FilterSegment, string][])
+                  : []),
               ] as [FilterSegment, string][]
             ).map(([key, label]) => (
               <button
@@ -544,15 +860,28 @@ export function PrivateChatsPanel({
                         <td className="hidden px-3 py-2.5 text-xs text-slate-500 tabular-nums md:table-cell">
                           {formatPersianDate(chat.lastMessageDate)}
                         </td>
-                        <td className="px-3 py-2.5 text-left text-xs text-slate-500 whitespace-nowrap">
-                          {[
-                            chat.isBot ? 'ربات' : 'شخصی',
-                            chat.isContact ? 'مخاطب' : null,
-                            chat.isArchived ? 'آرشیو' : null,
-                            chat.isDeleted ? 'حذف‌شده' : null,
-                          ]
-                            .filter(Boolean)
-                            .join(' · ')}
+                        <td className="px-3 py-2.5 text-left text-xs whitespace-nowrap">
+                          {alreadySentSet.has(chat.id) ? (
+                            <span className="inline-flex items-center gap-1 font-semibold text-[#0284C7]">
+                              <CheckCheck className="h-3.5 w-3.5 shrink-0" />
+                              <span>قبلاً دریافت کرده</span>
+                            </span>
+                          ) : notSentSet.has(chat.id) ? (
+                            <span className="font-semibold text-emerald-700">ارسال نشده</span>
+                          ) : scanErrorSet.has(chat.id) ? (
+                            <span className="text-amber-700">نیاز به بررسی مجدد</span>
+                          ) : (
+                            <span className="text-slate-500">
+                              {[
+                                chat.isBot ? 'ربات' : 'شخصی',
+                                chat.isContact ? 'مخاطب' : null,
+                                chat.isArchived ? 'آرشیو' : null,
+                                chat.isDeleted ? 'حذف‌شده' : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          )}
                         </td>
                       </tr>
                     );
@@ -719,7 +1048,23 @@ export function PrivateChatsPanel({
             </div>
 
             <div className="space-y-3">
-              <span className="block text-sm font-medium text-slate-800">گزینه‌های اعلان</span>
+              <span className="block text-sm font-medium text-slate-800">گزینه‌های اعلان و جلوگیری از تکرار</span>
+              <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={skipAlreadyDelivered}
+                  onChange={(e) => setSkipAlreadyDelivered(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
+                />
+                <span>
+                  <strong className="font-semibold text-slate-900">
+                    رد کردن خودکار کسانی که قبلاً این پیام را دریافت کرده‌اند
+                  </strong>
+                  <span className="mt-0.5 block text-[11px] leading-5 text-slate-500">
+                    آخرین پیام‌های چت مخاطب در تلگرام و تاریخچه سرور بررسی می‌شود و افراد تکراری بدون تاخیر رد می‌شوند.
+                  </span>
+                </span>
+              </label>
               <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
                 <input
                   type="checkbox"

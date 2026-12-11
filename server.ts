@@ -206,6 +206,38 @@ async function startServer() {
     }
   });
 
+  app.get('/api/forward/jobs', requireBearer, (req, res) => {
+    try {
+      const token = (req as Request & { sessionToken: string }).sessionToken;
+      const history = telegramManager.getJobHistory(token);
+      res.json(history);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'خطا در دریافت تاریخچه درخواست‌ها' });
+    }
+  });
+
+  app.get('/api/forward/jobs/:jobId', requireBearer, (req, res) => {
+    try {
+      const token = (req as Request & { sessionToken: string }).sessionToken;
+      const jobId = String(req.params.jobId || '');
+      const job = telegramManager.getJobById(token, jobId);
+      res.json({ job });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'درخواست مورد نظر یافت نشد' });
+    }
+  });
+
+  app.post('/api/forward/jobs/:jobId/resume-remaining', requireBearer, async (req, res) => {
+    try {
+      const token = (req as Request & { sessionToken: string }).sessionToken;
+      const jobId = String(req.params.jobId || '');
+      const job = await telegramManager.resumeRemainingFromJob(token, jobId, req.body || {});
+      res.json({ job });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'خطا در ادامه ارسال برای باقی‌مانده‌ها' });
+    }
+  });
+
   // SSE stream via query token fallback or Bearer? Wait: EventSource cannot send custom Authorization headers,
   // so we can also read Authorization header via fetch-based SSE or stick to clean polling / fetch stream!
   // Let's keep /api/forward/events accepting Authorization header via fetch ReadableStream on client so tokens never appear in URLs!
@@ -216,6 +248,46 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
     telegramManager.attachSseListener(token, res);
+  });
+
+  // Pre-send delivery scan (check who already received a post before forwarding)
+  app.post('/api/forward/scan/start', requireBearer, async (req, res) => {
+    try {
+      const token = (req as Request & { sessionToken: string }).sessionToken;
+      const scan = await telegramManager.startDeliveryScan(token, req.body || {});
+      res.json({ scan });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'خطا در شروع بررسی' });
+    }
+  });
+
+  app.post('/api/forward/scan/stop', requireBearer, (req, res) => {
+    try {
+      const token = (req as Request & { sessionToken: string }).sessionToken;
+      const scan = telegramManager.stopDeliveryScan(token);
+      res.json({ scan });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'خطا در توقف بررسی' });
+    }
+  });
+
+  app.get('/api/forward/scan/status', requireBearer, (req, res) => {
+    try {
+      const token = (req as Request & { sessionToken: string }).sessionToken;
+      const scan = telegramManager.getDeliveryScanState(token);
+      res.json({ scan });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'خطا در دریافت وضعیت بررسی' });
+    }
+  });
+
+  app.get('/api/forward/scan/events', requireBearer, (req, res) => {
+    const token = (req as Request & { sessionToken: string }).sessionToken;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    telegramManager.attachScanSseListener(token, res);
   });
 
   if (process.env.NODE_ENV !== 'production') {

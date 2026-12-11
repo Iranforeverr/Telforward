@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AccountProfile,
   AuthStage,
   ChannelMessagePreview,
   ForwardingJobState,
+  ForwardingJobSummary,
   PrivateChatDialog,
 } from '../shared/types';
 import { AccountConnectPanel } from './components/AccountConnectPanel';
@@ -15,6 +16,37 @@ import { subscribeForwardEvents, telegramApi } from './lib/api';
 import { formatPersianNumber } from './lib/formatters';
 
 type WorkspaceTab = 'connect' | 'channel' | 'chats' | 'console';
+
+function isStatusActive(status: ForwardingJobState['status']): boolean {
+  return status === 'running' || status === 'paused' || status === 'flood_wait';
+}
+
+function jobToSummary(job: ForwardingJobState): ForwardingJobSummary {
+  const alreadySent = job.alreadySent || 0;
+  const remaining = Math.max(0, job.total - (job.sent + alreadySent));
+  return {
+    id: job.id,
+    accountId: job.accountId,
+    sourceChannelId: job.sourceChannelId,
+    sourceChannelTitle: job.sourceChannelTitle,
+    sourceChannelUsername: job.sourceChannelUsername,
+    messageIds: job.messageIds,
+    postTextSnippet: job.postTextSnippet,
+    status: job.status,
+    total: job.total,
+    sent: job.sent,
+    alreadySent,
+    failed: job.failed,
+    skipped: job.skipped,
+    remaining,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    delaySeconds: job.delaySeconds,
+    targetDurationHours: job.targetDurationHours,
+    dropAuthor: job.dropAuthor,
+    silent: job.silent,
+  };
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('connect');
@@ -30,14 +62,63 @@ export default function App() {
   const [selectedUserIds, setSelectedUserIds] = useState<Set<string>>(new Set());
 
   const [job, setJob] = useState<ForwardingJobState | null>(null);
+  const [activeJob, setActiveJob] = useState<ForwardingJobState | null>(null);
+  const [jobHistory, setJobHistory] = useState<ForwardingJobSummary[]>([]);
+  const selectedJobIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    selectedJobIdRef.current = job?.id ?? null;
+  }, [job?.id]);
+
+  const loadAccountJobs = useCallback(async (sessionToken: string, selectLatestIfEmpty = true) => {
+    try {
+      const res = await telegramApi.getForwardJobs(sessionToken);
+      setJobHistory(res.jobs);
+      setActiveJob(res.activeJob);
+
+      if (res.activeJob) {
+        if (!selectedJobIdRef.current || selectedJobIdRef.current === res.activeJob.id) {
+          setJob(res.activeJob);
+        }
+      } else if (selectLatestIfEmpty && !selectedJobIdRef.current && res.jobs.length > 0) {
+        const latest = await telegramApi.getForwardJobById(sessionToken, res.jobs[0].id);
+        setJob(latest.job);
+      }
+    } catch {
+      // ignore transient fetch errors on connect
+    }
+  }, []);
 
   useEffect(() => {
     if (!token || authStage !== 'connected') return;
+
+    loadAccountJobs(token, true);
+
     const unsubscribe = subscribeForwardEvents(token, (nextJob) => {
-      setJob(nextJob);
+      const live = isStatusActive(nextJob.status);
+      setActiveJob(live ? nextJob : null);
+
+      setJob((prev) => {
+        if (!prev || prev.id === nextJob.id) {
+          return nextJob;
+        }
+        return prev;
+      });
+
+      const summary = jobToSummary(nextJob);
+      setJobHistory((prev) => {
+        const idx = prev.findIndex((item) => item.id === summary.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = summary;
+          return copy;
+        }
+        return [summary, ...prev];
+      });
     });
+
     return unsubscribe;
-  }, [token, authStage]);
+  }, [token, authStage, loadAccountJobs]);
 
   function handleResetSessionState() {
     setToken(null);
@@ -48,6 +129,9 @@ export default function App() {
     setChatsLoaded(false);
     setSelectedUserIds(new Set());
     setJob(null);
+    setActiveJob(null);
+    setJobHistory([]);
+    selectedJobIdRef.current = null;
     setActiveTab('connect');
   }
 
@@ -64,6 +148,7 @@ export default function App() {
     targetDurationHours: number | null;
     dropAuthor: boolean;
     silent: boolean;
+    skipAlreadyDelivered: boolean;
   }) {
     if (!token || !selectedPost) return;
     const res = await telegramApi.startForwarding(token, {
@@ -75,33 +160,37 @@ export default function App() {
       targetDurationHours: config.targetDurationHours,
       dropAuthor: config.dropAuthor,
       silent: config.silent,
+      skipAlreadyDelivered: config.skipAlreadyDelivered,
+      postTextSnippet: selectedPost.text.slice(0, 140),
+      postDate: selectedPost.date,
     });
     setJob(res.job);
+    setActiveJob(res.job);
+    setJobHistory((prev) => [jobToSummary(res.job), ...prev.filter((j) => j.id !== res.job.id)]);
     setActiveTab('console');
   }
 
-  async function handleRetryFailed(failedUserIds: string[]) {
-    if (!token || !selectedPost || !job) return;
-    const res = await telegramApi.startForwarding(token, {
-      sourceKey: selectedPost.sourceKey,
-      messageIds: selectedPost.albumMessageIds,
-      targetUserIds: failedUserIds,
-      delaySeconds: job.delaySeconds,
-      jitterSeconds: 2,
-      targetDurationHours: null,
-      dropAuthor: job.dropAuthor,
-      silent: job.silent,
-    });
+  async function handleSelectJob(jobId: string) {
+    if (!token) return;
+    const res = await telegramApi.getForwardJobById(token, jobId);
     setJob(res.job);
   }
 
+  async function handleResumeRemaining(jobId: string, targetDurationHours: number | null) {
+    if (!token) return;
+    const res = await telegramApi.resumeRemainingJob(token, jobId, {
+      targetDurationHours,
+      skipAlreadyDelivered: true,
+    });
+    setJob(res.job);
+    setActiveJob(res.job);
+    setJobHistory((prev) => [jobToSummary(res.job), ...prev.filter((j) => j.id !== res.job.id)]);
+    setActiveTab('console');
+  }
+
   const isConnected = authStage === 'connected' && Boolean(token);
-  const isJobActive = Boolean(
-    job &&
-      (job.status === 'running' ||
-        job.status === 'paused' ||
-        job.status === 'flood_wait')
-  );
+  const activeJobId = activeJob && isStatusActive(activeJob.status) ? activeJob.id : null;
+  const isJobActive = Boolean(activeJobId);
 
   const navItems: { id: WorkspaceTab; label: string; enabled: boolean }[] = [
     { id: 'connect', label: 'اتصال اکانت', enabled: true },
@@ -109,6 +198,8 @@ export default function App() {
     { id: 'chats', label: 'چت‌های شخصی', enabled: isConnected },
     { id: 'console', label: 'گزارش ارسال', enabled: isConnected },
   ];
+
+  const displayJobForSidebar = activeJob || job;
 
   const steps: {
     id: WorkspaceTab;
@@ -141,9 +232,11 @@ export default function App() {
     {
       id: 'console',
       title: '04. مانیتورینگ و گزارش ارسال',
-      meta: job
-        ? `${formatPersianNumber(job.sent)} ارسال‌شده · ${formatPersianNumber(job.failed)} ناموفق`
-        : 'آماده اجرا',
+      meta: displayJobForSidebar
+        ? `${formatPersianNumber(displayJobForSidebar.sent)} ارسال‌شده · ${formatPersianNumber(displayJobForSidebar.alreadySent || 0)} تکراری`
+        : jobHistory.length > 0
+          ? `${formatPersianNumber(jobHistory.length)} درخواست قبلی`
+          : 'آماده اجرا',
       enabled: isConnected,
     },
   ];
@@ -280,11 +373,14 @@ export default function App() {
                 token={token}
                 authStage={authStage}
                 user={user}
+                activeJob={activeJob}
+                jobHistoryCount={jobHistory.length}
                 onSessionToken={setToken}
                 onAuthStage={setAuthStage}
                 onUserLoaded={setUser}
                 onOpenApiGuide={() => setApiGuideOpen(true)}
                 onProceedNext={() => setActiveTab('channel')}
+                onGoToConsole={() => setActiveTab('console')}
               />
             )}
 
@@ -317,19 +413,27 @@ export default function App() {
             {activeTab === 'console' && isConnected && token && (
               <ForwardingConsolePanel
                 job={job}
+                jobHistory={jobHistory}
+                activeJobId={activeJobId}
                 onPause={async () => {
                   const res = await telegramApi.pauseForwarding(token);
                   setJob(res.job);
+                  setActiveJob(res.job);
                 }}
                 onResume={async () => {
                   const res = await telegramApi.resumeForwarding(token);
                   setJob(res.job);
+                  setActiveJob(res.job);
                 }}
                 onStop={async () => {
                   const res = await telegramApi.stopForwarding(token);
                   setJob(res.job);
+                  setActiveJob(null);
+                  await loadAccountJobs(token, false);
                 }}
-                onRetryFailed={handleRetryFailed}
+                onSelectJob={handleSelectJob}
+                onResumeRemaining={handleResumeRemaining}
+                onRefreshHistory={() => loadAccountJobs(token, false)}
                 onGoToChats={() => setActiveTab('chats')}
               />
             )}

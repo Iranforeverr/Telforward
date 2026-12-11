@@ -7,12 +7,15 @@ import type {
   AccountProfile,
   ChannelMessagePreview,
   ChannelSummary,
+  DeliveryScanState,
   ForwardingJobState,
+  ForwardingJobSummary,
   ForwardingLogEntry,
   MediaKind,
   PrivateChatDialog,
   PrivateChatsBatchResponse,
 } from '../shared/types.js';
+import { jobStore } from './jobStore.js';
 
 const {
   TelegramClient,
@@ -48,6 +51,13 @@ interface DialogScanState {
   done: boolean;
 }
 
+interface CachedSourceEntity {
+  entity: ApiNamespace.TypeEntityLike;
+  channelId: string;
+  channelTitle: string;
+  channelUsername: string | null;
+}
+
 interface ForwardingJobConfig {
   sourceKey: string;
   messageIds: number[];
@@ -57,6 +67,30 @@ interface ForwardingJobConfig {
   targetDurationHours?: number | null;
   dropAuthor: boolean;
   silent: boolean;
+  skipAlreadyDelivered?: boolean;
+  postTextSnippet?: string;
+  postDate?: number;
+}
+
+interface DeliveryScanConfig {
+  sourceKey: string;
+  messageIds: number[];
+  targetUserIds: string[];
+  postDate?: number;
+  postTextSnippet?: string;
+}
+
+interface ActiveJobRuntime {
+  job: ForwardingJobState;
+  client: TelegramClientType;
+  abortFlag: boolean;
+  paused: boolean;
+}
+
+interface ActiveScanRuntime {
+  scan: DeliveryScanState;
+  client: TelegramClientType;
+  abortFlag: boolean;
 }
 
 interface SessionContext {
@@ -72,11 +106,7 @@ interface SessionContext {
   dialogsCache: Map<string, CachedDialog>;
   dialogScan: DialogScanState | null;
   channelsCache: Map<string, CachedChannel>;
-  sourceEntitiesCache: Map<string, ApiNamespace.TypeEntityLike>;
-  job: ForwardingJobState | null;
-  jobAbortFlag: boolean;
-  jobPaused: boolean;
-  sseListeners: Set<Response>;
+  sourceEntitiesCache: Map<string, CachedSourceEntity>;
   lastActivityAt: number;
 }
 
@@ -142,7 +172,63 @@ export function translateTelegramError(err: unknown): string {
   if (code.includes('AUTH_KEY_UNREGISTERED') || code.includes('SESSION_REVOKED')) {
     return 'نشست تلگرام منقضی یا لغو شده است. لطفاً دوباره وارد شوید.';
   }
+  if (code.includes('PEER_FLOOD')) {
+    return 'محدودیت اسپم موقت تلگرام (PeerFlood) برای این اکانت فعال شده است.';
+  }
+  if (code.includes('USER_PRIVACY_RESTRICTED')) {
+    return 'تنظیمات حریم خصوصی این کاربر اجازه دریافت پیام را نمی‌دهد.';
+  }
+  if (code.includes('YOU_BLOCKED_USER')) {
+    return 'شما این کاربر را مسدود کرده‌اید.';
+  }
+  if (code.includes('FORWARD_TIMEOUT') || code.includes('CONNECT_TIMEOUT') || code.includes('TIMEOUT')) {
+    return 'پاسخی از سرور تلگرام دریافت نشد (تایم‌اوت شبکه).';
+  }
   return `خطای تلگرام: ${code}`;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, timeoutCode: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(timeoutCode));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function normalizeTextForMatch(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 80);
+}
+
+function isPermanentRecipientError(errCode: string): boolean {
+  return (
+    errCode.includes('USER_IS_BLOCKED') ||
+    errCode.includes('INPUT_USER_DEACTIVATED') ||
+    errCode.includes('PEER_ID_INVALID') ||
+    errCode.includes('USER_ID_INVALID') ||
+    errCode.includes('USER_PRIVACY_RESTRICTED') ||
+    errCode.includes('CHAT_WRITE_FORBIDDEN') ||
+    errCode.includes('CHAT_FORWARDS_RESTRICTED') ||
+    errCode.includes('MESSAGE_ID_INVALID') ||
+    errCode.includes('MSG_ID_INVALID') ||
+    errCode.includes('YOU_BLOCKED_USER') ||
+    errCode.includes('PEER_FLOOD') ||
+    errCode.includes('AUTH_KEY_UNREGISTERED') ||
+    errCode.includes('SESSION_REVOKED')
+  );
+}
+
+function isJobStatusActive(status: ForwardingJobState['status']): boolean {
+  return status === 'running' || status === 'paused' || status === 'flood_wait';
 }
 
 function formatUserProfile(me: ApiNamespace.User): AccountProfile {
@@ -226,18 +312,24 @@ function parseChannelReference(rawLinkOrHandle: string, explicitMsgId?: number):
 
 class TelegramManager {
   private sessions = new Map<string, SessionContext>();
+  private activeJobsByAccount = new Map<string, ActiveJobRuntime>();
+  private sseListenersByAccount = new Map<string, Set<Response>>();
+  private activeScansByAccount = new Map<string, ActiveScanRuntime>();
+  private scanSseListenersByAccount = new Map<string, Set<Response>>();
+  private latestClientByAccount = new Map<string, TelegramClientType>();
 
   constructor() {
-    // Cleanup idle sessions older than 3 hours with no running job
+    // Cleanup idle sessions older than 6 hours with no running job using that client
     const timer = setInterval(() => {
       const now = Date.now();
       for (const [token, ctx] of this.sessions.entries()) {
-        const isJobActive =
-          ctx.job &&
-          (ctx.job.status === 'running' ||
-            ctx.job.status === 'paused' ||
-            ctx.job.status === 'flood_wait');
-        if (!isJobActive && now - ctx.lastActivityAt > 3 * 60 * 60 * 1000) {
+        const accountId = ctx.user?.id;
+        const activeRuntime = accountId ? this.activeJobsByAccount.get(accountId) : undefined;
+        const clientBusy =
+          Boolean(activeRuntime) &&
+          isJobStatusActive(activeRuntime!.job.status) &&
+          activeRuntime!.client === ctx.client;
+        if (!clientBusy && now - ctx.lastActivityAt > 6 * 60 * 60 * 1000) {
           this.disconnect(token).catch(() => {});
         }
       }
@@ -332,10 +424,6 @@ class TelegramManager {
         dialogScan: null,
         channelsCache: new Map(),
         sourceEntitiesCache: new Map(),
-        job: null,
-        jobAbortFlag: false,
-        jobPaused: false,
-        sseListeners: new Set(),
         lastActivityAt: Date.now(),
       });
       return {
@@ -381,6 +469,7 @@ class TelegramManager {
       const me = (await ctx.client.getMe()) as ApiNamespace.User;
       ctx.user = formatUserProfile(me);
       ctx.authStage = 'connected';
+      this.latestClientByAccount.set(ctx.user.id, ctx.client);
       return { stage: 'connected', user: ctx.user };
     } catch (err) {
       const errCode = getTelegramErrorCode(err);
@@ -422,6 +511,7 @@ class TelegramManager {
       const me = (await ctx.client.getMe()) as ApiNamespace.User;
       ctx.user = formatUserProfile(me);
       ctx.authStage = 'connected';
+      this.latestClientByAccount.set(ctx.user.id, ctx.client);
       return { stage: 'connected', user: ctx.user };
     } catch (err) {
       throw new Error(translateTelegramError(err));
@@ -460,12 +550,9 @@ class TelegramManager {
         dialogScan: null,
         channelsCache: new Map(),
         sourceEntitiesCache: new Map(),
-        job: null,
-        jobAbortFlag: false,
-        jobPaused: false,
-        sseListeners: new Set(),
         lastActivityAt: Date.now(),
       });
+      this.latestClientByAccount.set(user.id, client);
       return { token, stage: 'connected', user };
     } catch (err) {
       await client.disconnect().catch(() => {});
@@ -489,17 +576,23 @@ class TelegramManager {
   async disconnect(token: string): Promise<void> {
     const ctx = this.sessions.get(token);
     if (!ctx) return;
-    ctx.jobAbortFlag = true;
-    for (const res of ctx.sseListeners) {
-      try {
-        res.end();
-      } catch {
-        // ignore
-      }
-    }
-    ctx.sseListeners.clear();
-    await ctx.client.disconnect().catch(() => {});
     this.sessions.delete(token);
+
+    const accountId = ctx.user?.id;
+    const activeRuntime = accountId ? this.activeJobsByAccount.get(accountId) : undefined;
+    const isClientRunningJob =
+      Boolean(activeRuntime) &&
+      isJobStatusActive(activeRuntime!.job.status) &&
+      activeRuntime!.client === ctx.client;
+
+    if (accountId && this.latestClientByAccount.get(accountId) === ctx.client) {
+      this.latestClientByAccount.delete(accountId);
+    }
+
+    // Do NOT kill an actively running background job when the user disconnects a browser tab/session
+    if (!isClientRunningJob) {
+      await ctx.client.disconnect().catch(() => {});
+    }
   }
 
   private createInitialScanState(): DialogScanState {
@@ -835,7 +928,12 @@ class TelegramManager {
       const previews: ChannelMessagePreview[] = [];
 
       const sourceKey = `ch_${channelId}`;
-      ctx.sourceEntitiesCache.set(sourceKey, entity);
+      ctx.sourceEntitiesCache.set(sourceKey, {
+        entity,
+        channelId,
+        channelTitle,
+        channelUsername,
+      });
 
       for (const msg of messages) {
         if (!msg || !(msg instanceof Api.Message)) continue;
@@ -955,7 +1053,12 @@ class TelegramManager {
       }
 
       const sourceKey = `ch_${channelId}`;
-      ctx.sourceEntitiesCache.set(sourceKey, entity);
+      ctx.sourceEntitiesCache.set(sourceKey, {
+        entity,
+        channelId,
+        channelTitle,
+        channelUsername,
+      });
 
       return {
         sourceKey,
@@ -976,93 +1079,591 @@ class TelegramManager {
     }
   }
 
-  private broadcastJobState(ctx: SessionContext) {
-    if (!ctx.job) return;
-    const payload = `data: ${JSON.stringify(ctx.job)}\n\n`;
-    for (const res of ctx.sseListeners) {
+  private broadcastJobState(accountId: string, job: ForwardingJobState, persistImmediate = false) {
+    jobStore.upsertJob(job, persistImmediate);
+    const listeners = this.sseListenersByAccount.get(accountId);
+    if (!listeners || listeners.size === 0) return;
+    const payload = `data: ${JSON.stringify(job)}\n\n`;
+    for (const res of listeners) {
       try {
         res.write(payload);
       } catch {
-        ctx.sseListeners.delete(res);
+        listeners.delete(res);
       }
     }
   }
 
   attachSseListener(token: string, res: Response) {
     const ctx = this.requireConnected(token);
-    ctx.sseListeners.add(res);
-    if (ctx.job) {
-      res.write(`data: ${JSON.stringify(ctx.job)}\n\n`);
+    const accountId = ctx.user!.id;
+    let listeners = this.sseListenersByAccount.get(accountId);
+    if (!listeners) {
+      listeners = new Set();
+      this.sseListenersByAccount.set(accountId, listeners);
+    }
+    listeners.add(res);
+
+    const active = this.activeJobsByAccount.get(accountId);
+    if (active) {
+      try {
+        res.write(`data: ${JSON.stringify(active.job)}\n\n`);
+      } catch {
+        listeners.delete(res);
+      }
     }
     res.on('close', () => {
-      ctx.sseListeners.delete(res);
+      listeners?.delete(res);
     });
   }
 
   getJobState(token: string): ForwardingJobState | null {
     const ctx = this.requireConnected(token);
-    return ctx.job;
+    const accountId = ctx.user!.id;
+    const active = this.activeJobsByAccount.get(accountId);
+    if (active) return active.job;
+    const history = jobStore.getJobsForAccount(accountId);
+    return history[0] || null;
+  }
+
+  getJobHistory(token: string): {
+    activeJob: ForwardingJobState | null;
+    jobs: ForwardingJobSummary[];
+  } {
+    const ctx = this.requireConnected(token);
+    const accountId = ctx.user!.id;
+    const activeRuntime = this.activeJobsByAccount.get(accountId);
+    const activeJob =
+      activeRuntime && isJobStatusActive(activeRuntime.job.status)
+        ? activeRuntime.job
+        : null;
+    const jobs = jobStore.getJobsForAccount(accountId).map((j) => jobStore.toSummary(j));
+    return { activeJob, jobs };
+  }
+
+  getJobById(token: string, jobId: string): ForwardingJobState {
+    const ctx = this.requireConnected(token);
+    const accountId = ctx.user!.id;
+    const activeRuntime = this.activeJobsByAccount.get(accountId);
+    if (activeRuntime && activeRuntime.job.id === jobId) {
+      return activeRuntime.job;
+    }
+    const stored = jobStore.getJobById(accountId, jobId);
+    if (!stored) {
+      throw new Error('گزارش عملیات مورد نظر یافت نشد.');
+    }
+    return stored;
   }
 
   pauseJob(token: string): ForwardingJobState {
     const ctx = this.requireConnected(token);
-    if (!ctx.job || (ctx.job.status !== 'running' && ctx.job.status !== 'flood_wait')) {
+    const accountId = ctx.user!.id;
+    const runtime = this.activeJobsByAccount.get(accountId);
+    if (!runtime || (runtime.job.status !== 'running' && runtime.job.status !== 'flood_wait')) {
       throw new Error('عملیات فعالی برای توقف موقت وجود ندارد.');
     }
-    ctx.jobPaused = true;
-    ctx.job.status = 'paused';
-    this.broadcastJobState(ctx);
-    return ctx.job;
+    runtime.paused = true;
+    runtime.job.status = 'paused';
+    this.broadcastJobState(accountId, runtime.job, true);
+    return runtime.job;
   }
 
   resumeJob(token: string): ForwardingJobState {
     const ctx = this.requireConnected(token);
-    if (!ctx.job || ctx.job.status !== 'paused') {
+    const accountId = ctx.user!.id;
+    const runtime = this.activeJobsByAccount.get(accountId);
+    if (!runtime || runtime.job.status !== 'paused') {
       throw new Error('عملیات در حالت توقف موقت نیست.');
     }
-    ctx.jobPaused = false;
-    ctx.job.status = 'running';
-    this.broadcastJobState(ctx);
-    return ctx.job;
+    runtime.paused = false;
+    runtime.job.status = 'running';
+    this.broadcastJobState(accountId, runtime.job, true);
+    return runtime.job;
   }
 
   stopJob(token: string): ForwardingJobState {
     const ctx = this.requireConnected(token);
-    if (!ctx.job) {
+    const accountId = ctx.user!.id;
+    const runtime = this.activeJobsByAccount.get(accountId);
+    if (!runtime || !isJobStatusActive(runtime.job.status)) {
       throw new Error('عملیات فعالی وجود ندارد.');
     }
-    ctx.jobAbortFlag = true;
-    ctx.jobPaused = false;
-    ctx.job.status = 'stopped';
-    ctx.job.finishedAt = Date.now();
-    this.broadcastJobState(ctx);
-    return ctx.job;
+    runtime.abortFlag = true;
+    runtime.paused = false;
+    runtime.job.status = 'stopped';
+    runtime.job.finishedAt = Date.now();
+    this.broadcastJobState(accountId, runtime.job, true);
+    return runtime.job;
   }
 
   private async interruptibleSleep(
-    ctx: SessionContext,
+    runtime: ActiveJobRuntime,
     ms: number,
     respectPause = false
   ): Promise<boolean> {
     const step = 250;
     let elapsed = 0;
     while (elapsed < ms) {
-      if (ctx.jobAbortFlag) return false;
-      if (respectPause && ctx.jobPaused) {
+      if (runtime.abortFlag) return false;
+      if (respectPause && runtime.paused) {
         await new Promise((r) => setTimeout(r, step));
         continue;
       }
       await new Promise((r) => setTimeout(r, Math.min(step, ms - elapsed)));
       elapsed += step;
     }
-    return !ctx.jobAbortFlag;
+    return !runtime.abortFlag;
   }
 
-  private async waitWhilePaused(ctx: SessionContext): Promise<boolean> {
-    while (ctx.jobPaused && !ctx.jobAbortFlag) {
+  private async waitWhilePaused(runtime: ActiveJobRuntime): Promise<boolean> {
+    while (runtime.paused && !runtime.abortFlag) {
       await new Promise((r) => setTimeout(r, 250));
     }
-    return !ctx.jobAbortFlag;
+    return !runtime.abortFlag;
+  }
+
+  private async ensureRuntimeConnected(
+    accountId: string,
+    runtime: ActiveJobRuntime
+  ): Promise<void> {
+    if (runtime.client.connected) return;
+    try {
+      await withTimeout(runtime.client.connect(), 20000, 'CONNECT_TIMEOUT');
+      return;
+    } catch {
+      const fresher = this.latestClientByAccount.get(accountId);
+      if (fresher && fresher !== runtime.client) {
+        if (!fresher.connected) {
+          await withTimeout(fresher.connect(), 20000, 'CONNECT_TIMEOUT').catch(() => {});
+        }
+        if (fresher.connected) {
+          runtime.client = fresher;
+          return;
+        }
+      }
+      await this.interruptibleSleep(runtime, 6000);
+      if (!runtime.abortFlag) {
+        await withTimeout(runtime.client.connect(), 20000, 'CONNECT_TIMEOUT');
+      }
+    }
+  }
+
+  private async checkAlreadyReceivedInChat(
+    client: TelegramClientType,
+    inputPeer: ApiNamespace.InputPeerUser,
+    sourceChannelId: string,
+    sourceChannelTitle: string,
+    messageIds: number[],
+    postTextSnippet: string
+  ): Promise<{ matched: boolean; floodWaitSeconds?: number; error?: string }> {
+    const rawChannelNum = sourceChannelId.replace(/^-100/, '').replace(/^-/, '');
+    const snippetNorm = normalizeTextForMatch(postTextSnippet);
+
+    try {
+      const recent = await withTimeout(
+        client.getMessages(inputPeer, { limit: 10 }),
+        20000,
+        'HISTORY_TIMEOUT'
+      );
+
+      for (const m of recent) {
+        if (!m || !(m instanceof Api.Message)) continue;
+
+        // Match 1: Official forward from the exact channel + message ID
+        if (m.fwdFrom) {
+          const fwdChannelPost = m.fwdFrom.channelPost;
+          if (fwdChannelPost && messageIds.includes(fwdChannelPost)) {
+            const fromId = m.fwdFrom.fromId;
+            if (
+              fromId &&
+              'channelId' in fromId &&
+              (fromId as ApiNamespace.PeerChannel).channelId.toString() === rawChannelNum
+            ) {
+              return { matched: true };
+            }
+            if (m.out && m.fwdFrom.fromName && m.fwdFrom.fromName === sourceChannelTitle) {
+              return { matched: true };
+            }
+          }
+        }
+
+        // Match 2: Copy without author (dropAuthor: true) matching outgoing text snippet
+        if (m.out && snippetNorm.length >= 12 && m.message) {
+          const msgNorm = normalizeTextForMatch(m.message);
+          if (msgNorm === snippetNorm || msgNorm.startsWith(snippetNorm)) {
+            return { matched: true };
+          }
+        }
+      }
+      return { matched: false };
+    } catch (err) {
+      const errCode = getTelegramErrorCode(err);
+      const floodMatch = errCode.match(/FLOOD_WAIT_(\d+)/);
+      const explicitSeconds = (err as { seconds?: number })?.seconds;
+      const waitSecs = explicitSeconds || (floodMatch ? Number(floodMatch[1]) : 0);
+      if (waitSecs > 0) {
+        return { matched: false, floodWaitSeconds: waitSecs };
+      }
+      return { matched: false, error: translateTelegramError(err) };
+    }
+  }
+
+  private broadcastScanState(accountId: string, scan: DeliveryScanState) {
+    const listeners = this.scanSseListenersByAccount.get(accountId);
+    if (!listeners || listeners.size === 0) return;
+    const payload = `data: ${JSON.stringify(scan)}\n\n`;
+    for (const res of listeners) {
+      try {
+        res.write(payload);
+      } catch {
+        listeners.delete(res);
+      }
+    }
+  }
+
+  attachScanSseListener(token: string, res: Response) {
+    const ctx = this.requireConnected(token);
+    const accountId = ctx.user!.id;
+    let listeners = this.scanSseListenersByAccount.get(accountId);
+    if (!listeners) {
+      listeners = new Set();
+      this.scanSseListenersByAccount.set(accountId, listeners);
+    }
+    listeners.add(res);
+
+    const active = this.activeScansByAccount.get(accountId);
+    if (active) {
+      try {
+        res.write(`data: ${JSON.stringify(active.scan)}\n\n`);
+      } catch {
+        listeners.delete(res);
+      }
+    }
+    res.on('close', () => {
+      listeners?.delete(res);
+    });
+  }
+
+  getDeliveryScanState(token: string): DeliveryScanState | null {
+    const ctx = this.requireConnected(token);
+    const accountId = ctx.user!.id;
+    return this.activeScansByAccount.get(accountId)?.scan || null;
+  }
+
+  stopDeliveryScan(token: string): DeliveryScanState {
+    const ctx = this.requireConnected(token);
+    const accountId = ctx.user!.id;
+    const runtime = this.activeScansByAccount.get(accountId);
+    if (!runtime) {
+      throw new Error('اسکن فعالی برای توقف وجود ندارد.');
+    }
+    runtime.abortFlag = true;
+    if (runtime.scan.status === 'running' || runtime.scan.status === 'flood_wait') {
+      runtime.scan.status = 'stopped';
+      runtime.scan.currentRecipientName = null;
+      runtime.scan.floodWaitSeconds = 0;
+      runtime.scan.finishedAt = Date.now();
+      this.broadcastScanState(accountId, runtime.scan);
+    }
+    return runtime.scan;
+  }
+
+  async startDeliveryScan(
+    token: string,
+    config: DeliveryScanConfig
+  ): Promise<DeliveryScanState> {
+    const ctx = this.requireConnected(token);
+    const accountId = ctx.user!.id;
+
+    // Stop any previous running scan cleanly
+    const prev = this.activeScansByAccount.get(accountId);
+    if (prev && (prev.scan.status === 'running' || prev.scan.status === 'flood_wait')) {
+      prev.abortFlag = true;
+    }
+
+    const sourceInfo = ctx.sourceEntitiesCache.get(config.sourceKey);
+    if (!sourceInfo) {
+      throw new Error('اطلاعات کانال مبدأ در نشست یافت نشد. لطفاً دوباره پیام کانال را بارگذاری کنید.');
+    }
+
+    const messageIds = (config.messageIds || [])
+      .map((id) => Number(id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    if (messageIds.length === 0) {
+      throw new Error('شناسه پیام کانال معتبر نیست.');
+    }
+
+    const uniqueTargetIds = Array.from(new Set(config.targetUserIds || []));
+    const recipients: CachedDialog[] = [];
+    for (const uid of uniqueTargetIds) {
+      const found = ctx.dialogsCache.get(String(uid));
+      if (found) recipients.push(found);
+    }
+    if (recipients.length === 0) {
+      throw new Error('چتی برای بررسی پیدا نشد. لطفاً لیست چت‌های شخصی را بارگذاری کنید.');
+    }
+
+    const postDate = Number(config.postDate) || 0;
+    const postTextSnippet = String(config.postTextSnippet || '').trim().slice(0, 140);
+    const deliveredInHistory = jobStore.getDeliveredUserIdsForPost(
+      accountId,
+      sourceInfo.channelId,
+      messageIds[0]
+    );
+
+    const alreadySentIds: string[] = [];
+    const notSentIds: string[] = [];
+    const errorIds: string[] = [];
+    const needsTelegramCheck: CachedDialog[] = [];
+    let instantNotSentCount = 0;
+
+    // Fast synchronous pre-pass (0 Telegram API calls!)
+    for (const r of recipients) {
+      if (deliveredInHistory.has(r.summary.id)) {
+        alreadySentIds.push(r.summary.id);
+      } else if (
+        postDate > 0 &&
+        r.summary.lastMessageDate > 0 &&
+        r.summary.lastMessageDate < postDate - 300
+      ) {
+        // Chat had no messages since before the channel post existed => 100% NOT sent
+        notSentIds.push(r.summary.id);
+        instantNotSentCount++;
+      } else {
+        needsTelegramCheck.push(r);
+      }
+    }
+
+    const scan: DeliveryScanState = {
+      id: crypto.randomUUID(),
+      accountId,
+      sourceChannelId: sourceInfo.channelId,
+      sourceChannelTitle: sourceInfo.channelTitle,
+      messageIds,
+      status: needsTelegramCheck.length === 0 ? 'completed' : 'running',
+      total: recipients.length,
+      checked: alreadySentIds.length + notSentIds.length,
+      alreadySentIds,
+      notSentIds,
+      errorIds,
+      instantNotSentCount,
+      floodWaitSeconds: 0,
+      currentRecipientName: null,
+      startedAt: Date.now(),
+      finishedAt: needsTelegramCheck.length === 0 ? Date.now() : null,
+    };
+
+    const runtime: ActiveScanRuntime = {
+      scan,
+      client: ctx.client,
+      abortFlag: false,
+    };
+
+    this.activeScansByAccount.set(accountId, runtime);
+    this.broadcastScanState(accountId, scan);
+
+    if (needsTelegramCheck.length === 0) {
+      return scan;
+    }
+
+    // Async Telegram check for chats active after postDate
+    (async () => {
+      let paceDelayMs = 150;
+      let lastBroadcastAt = Date.now();
+
+      const sleepScan = async (ms: number): Promise<boolean> => {
+        const step = 150;
+        let elapsed = 0;
+        while (elapsed < ms) {
+          if (runtime.abortFlag) return false;
+          await new Promise((r) => setTimeout(r, Math.min(step, ms - elapsed)));
+          elapsed += step;
+        }
+        return !runtime.abortFlag;
+      };
+
+      const handleScanFlood = async (waitSecs: number): Promise<boolean> => {
+        paceDelayMs = Math.min(800, paceDelayMs + 200);
+        const totalWait = Math.min(3600, Math.max(3, waitSecs + 2));
+        runtime.scan.status = 'flood_wait';
+        for (let s = totalWait; s > 0; s--) {
+          if (runtime.abortFlag) return false;
+          runtime.scan.floodWaitSeconds = s;
+          this.broadcastScanState(accountId, runtime.scan);
+          const ok = await sleepScan(1000);
+          if (!ok) return false;
+        }
+        if (runtime.abortFlag) return false;
+        runtime.scan.floodWaitSeconds = 0;
+        runtime.scan.status = 'running';
+        this.broadcastScanState(accountId, runtime.scan);
+        return true;
+      };
+
+      for (let i = 0; i < needsTelegramCheck.length; i++) {
+        if (runtime.abortFlag) break;
+        const target = needsTelegramCheck[i];
+        runtime.scan.currentRecipientName = target.summary.fullName;
+
+        try {
+          if (!runtime.client.connected) {
+            await withTimeout(runtime.client.connect(), 20000, 'CONNECT_TIMEOUT').catch(() => {});
+          }
+
+          let res = await this.checkAlreadyReceivedInChat(
+            runtime.client,
+            target.inputPeer,
+            sourceInfo.channelId,
+            sourceInfo.channelTitle,
+            messageIds,
+            postTextSnippet
+          );
+
+          if (res.floodWaitSeconds && res.floodWaitSeconds > 0) {
+            const ok = await handleScanFlood(res.floodWaitSeconds);
+            if (!ok) break;
+            res = await this.checkAlreadyReceivedInChat(
+              runtime.client,
+              target.inputPeer,
+              sourceInfo.channelId,
+              sourceInfo.channelTitle,
+              messageIds,
+              postTextSnippet
+            );
+          }
+
+          if (res.matched) {
+            runtime.scan.alreadySentIds.push(target.summary.id);
+          } else if (res.error) {
+            runtime.scan.errorIds.push(target.summary.id);
+          } else {
+            runtime.scan.notSentIds.push(target.summary.id);
+          }
+        } catch {
+          runtime.scan.errorIds.push(target.summary.id);
+        }
+
+        runtime.scan.checked++;
+
+        const now = Date.now();
+        if (now - lastBroadcastAt >= 350 || i === needsTelegramCheck.length - 1) {
+          lastBroadcastAt = now;
+          this.broadcastScanState(accountId, runtime.scan);
+        }
+
+        if (i < needsTelegramCheck.length - 1 && !runtime.abortFlag) {
+          const ok = await sleepScan(paceDelayMs);
+          if (!ok) break;
+        }
+      }
+
+      runtime.scan.status = runtime.abortFlag ? 'stopped' : 'completed';
+      runtime.scan.currentRecipientName = null;
+      runtime.scan.floodWaitSeconds = 0;
+      runtime.scan.finishedAt = Date.now();
+      this.broadcastScanState(accountId, runtime.scan);
+    })().catch(() => {
+      runtime.scan.status = 'stopped';
+      runtime.scan.currentRecipientName = null;
+      runtime.scan.floodWaitSeconds = 0;
+      runtime.scan.finishedAt = Date.now();
+      this.broadcastScanState(accountId, runtime.scan);
+    });
+
+    return scan;
+  }
+
+  async resumeRemainingFromJob(
+    token: string,
+    jobId: string,
+    opts: {
+      targetDurationHours?: number | null;
+      delaySeconds?: number;
+      dropAuthor?: boolean;
+      silent?: boolean;
+      skipAlreadyDelivered?: boolean;
+    } = {}
+  ): Promise<ForwardingJobState> {
+    const ctx = this.requireConnected(token);
+    const accountId = ctx.user!.id;
+
+    const existingActive = this.activeJobsByAccount.get(accountId);
+    if (existingActive && isJobStatusActive(existingActive.job.status)) {
+      throw new Error('یک عملیات فوروارد هم‌اکنون در حال اجرا است. ابتدا آن را متوقف کنید.');
+    }
+
+    const oldJob = jobStore.getJobById(accountId, jobId);
+    if (!oldJob) {
+      throw new Error('درخواست قبلی مورد نظر یافت نشد.');
+    }
+
+    const remainingIds = oldJob.logs
+      .filter((entry) => entry.status !== 'sent' && entry.status !== 'already_sent')
+      .map((entry) => entry.userId);
+
+    if (remainingIds.length === 0) {
+      throw new Error('همه گیرندگان این درخواست قبلاً پیام را دریافت کرده‌اند.');
+    }
+
+    await this.ensureClientConnected(ctx);
+
+    // Resolve and cache source channel entity
+    const sourceKey = `ch_${oldJob.sourceChannelId}`;
+    if (!ctx.sourceEntitiesCache.has(sourceKey)) {
+      const cachedChannel = ctx.channelsCache.get(oldJob.sourceChannelId);
+      let entity: ApiNamespace.TypeEntityLike;
+      if (cachedChannel) {
+        entity = cachedChannel.entity;
+      } else {
+        const ref = oldJob.sourceChannelUsername || oldJob.sourceChannelId;
+        try {
+          entity = await withTimeout(ctx.client.getEntity(ref), 25000, 'CONNECT_TIMEOUT');
+        } catch {
+          // If numeric id failed before dialogs loaded, load dialogs once and retry
+          await this.getPrivateChatsBatch(token, false);
+          entity = await withTimeout(ctx.client.getEntity(ref), 25000, 'CONNECT_TIMEOUT');
+        }
+      }
+      ctx.sourceEntitiesCache.set(sourceKey, {
+        entity,
+        channelId: oldJob.sourceChannelId,
+        channelTitle: oldJob.sourceChannelTitle,
+        channelUsername: oldJob.sourceChannelUsername,
+      });
+    }
+
+    // Ensure all remaining recipient peers are loaded in dialogsCache
+    const missingCount = () => remainingIds.filter((id) => !ctx.dialogsCache.has(id)).length;
+    if (missingCount() > 0) {
+      let guard = 0;
+      while (missingCount() > 0 && guard < 40) {
+        guard++;
+        const batch = await this.getPrivateChatsBatch(token, false);
+        if (!batch.hasMore) break;
+      }
+    }
+
+    const availableRemainingIds = remainingIds.filter((id) => ctx.dialogsCache.has(id));
+    if (availableRemainingIds.length === 0) {
+      throw new Error(
+        'چت‌های باقی‌مانده در لیست چت‌های اکانت پیدا نشدند. لطفاً ابتدا لیست چت‌های شخصی را بارگذاری کنید.'
+      );
+    }
+
+    return this.startForwardingJob(token, {
+      sourceKey,
+      messageIds: oldJob.messageIds,
+      targetUserIds: availableRemainingIds,
+      delaySeconds: opts.delaySeconds ?? oldJob.delaySeconds,
+      jitterSeconds: 2,
+      targetDurationHours:
+        opts.targetDurationHours !== undefined
+          ? opts.targetDurationHours
+          : oldJob.targetDurationHours,
+      dropAuthor: opts.dropAuthor !== undefined ? opts.dropAuthor : oldJob.dropAuthor,
+      silent: opts.silent !== undefined ? opts.silent : oldJob.silent,
+      skipAlreadyDelivered: opts.skipAlreadyDelivered !== false,
+      postTextSnippet: oldJob.postTextSnippet,
+    });
   }
 
   async startForwardingJob(
@@ -1070,18 +1671,15 @@ class TelegramManager {
     config: ForwardingJobConfig
   ): Promise<ForwardingJobState> {
     const ctx = this.requireConnected(token);
+    const accountId = ctx.user!.id;
 
-    if (
-      ctx.job &&
-      (ctx.job.status === 'running' ||
-        ctx.job.status === 'paused' ||
-        ctx.job.status === 'flood_wait')
-    ) {
+    const existingActive = this.activeJobsByAccount.get(accountId);
+    if (existingActive && isJobStatusActive(existingActive.job.status)) {
       throw new Error('یک عملیات فوروارد هم‌اکنون در حال اجرا است. ابتدا آن را متوقف کنید.');
     }
 
-    const sourceEntity = ctx.sourceEntitiesCache.get(config.sourceKey);
-    if (!sourceEntity) {
+    const sourceInfo = ctx.sourceEntitiesCache.get(config.sourceKey);
+    if (!sourceInfo) {
       throw new Error('اطلاعات کانال مبدأ در نشست یافت نشد. لطفاً دوباره پیام کانال را بارگذاری کنید.');
     }
 
@@ -1129,6 +1727,10 @@ class TelegramManager {
       jitterSeconds = Math.min(30, Math.max(0, Number(config.jitterSeconds) || 2));
     }
 
+    const skipAlreadyDelivered = config.skipAlreadyDelivered !== false;
+    const postTextSnippet = String(config.postTextSnippet || '').trim().slice(0, 140);
+    const postDate = Number(config.postDate) || 0;
+
     const initialLogs: ForwardingLogEntry[] = recipients.map((r) => ({
       userId: r.summary.id,
       fullName: r.summary.fullName,
@@ -1137,13 +1739,18 @@ class TelegramManager {
       timestamp: Date.now(),
     }));
 
-    ctx.jobAbortFlag = false;
-    ctx.jobPaused = false;
-    ctx.job = {
+    const job: ForwardingJobState = {
       id: crypto.randomUUID(),
+      accountId,
+      sourceChannelId: sourceInfo.channelId,
+      sourceChannelTitle: sourceInfo.channelTitle,
+      sourceChannelUsername: sourceInfo.channelUsername,
+      messageIds,
+      postTextSnippet,
       status: 'running',
       total: recipients.length,
       sent: 0,
+      alreadySent: 0,
       failed: 0,
       skipped: 0,
       currentRecipientName: null,
@@ -1154,79 +1761,190 @@ class TelegramManager {
       targetDurationHours,
       dropAuthor: Boolean(config.dropAuthor),
       silent: Boolean(config.silent),
+      skipAlreadyDelivered,
       logs: initialLogs,
     };
 
-    this.broadcastJobState(ctx);
+    const runtime: ActiveJobRuntime = {
+      job,
+      client: ctx.client,
+      abortFlag: false,
+      paused: false,
+    };
 
-    // Run async background loop
+    this.activeJobsByAccount.set(accountId, runtime);
+    this.broadcastJobState(accountId, job, true);
+
+    const deliveredInHistory = skipAlreadyDelivered
+      ? jobStore.getDeliveredUserIdsForPost(accountId, sourceInfo.channelId, messageIds[0])
+      : new Set<string>();
+
+    // Run resilient async background loop
     (async () => {
+      let currentSourceEntity: ApiNamespace.TypeEntityLike = sourceInfo.entity;
+
+      const handleFloodWait = async (waitSecs: number): Promise<boolean> => {
+        const totalWait = Math.min(3600, Math.max(3, waitSecs + 2));
+        runtime.job.status = 'flood_wait';
+        for (let s = totalWait; s > 0; s--) {
+          if (runtime.abortFlag) return false;
+          runtime.job.floodWaitSeconds = s;
+          this.broadcastJobState(accountId, runtime.job, false);
+          const ok = await this.interruptibleSleep(runtime, 1000);
+          if (!ok) return false;
+        }
+        if (runtime.abortFlag) return false;
+        runtime.job.floodWaitSeconds = 0;
+        runtime.job.status = runtime.paused ? 'paused' : 'running';
+        this.broadcastJobState(accountId, runtime.job, false);
+        return this.waitWhilePaused(runtime);
+      };
+
       for (let i = 0; i < recipients.length; i++) {
-        if (ctx.jobAbortFlag) break;
-        const shouldContinue = await this.waitWhilePaused(ctx);
-        if (!shouldContinue || !ctx.job) break;
+        if (runtime.abortFlag) break;
+        const shouldContinue = await this.waitWhilePaused(runtime);
+        if (!shouldContinue) break;
 
         const target = recipients[i];
-        const logEntry = ctx.job.logs[i];
-        ctx.job.currentRecipientName = target.summary.fullName;
-        this.broadcastJobState(ctx);
+        const logEntry = runtime.job.logs[i];
+        runtime.job.currentRecipientName = target.summary.fullName;
+        this.broadcastJobState(accountId, runtime.job, false);
 
-        let delivered = false;
-        let attempts = 0;
-
-        while (!delivered && attempts < 3 && !ctx.jobAbortFlag) {
-          attempts++;
-          try {
-            await ctx.client.forwardMessages(target.inputPeer, {
-              messages: messageIds,
-              fromPeer: sourceEntity,
-              dropAuthor: Boolean(config.dropAuthor),
-              silent: Boolean(config.silent),
-            });
-
-            logEntry.status = 'sent';
+        try {
+          // Layer 1: Instant check against local persisted history (0 Telegram API calls)
+          if (skipAlreadyDelivered && deliveredInHistory.has(target.summary.id)) {
+            logEntry.status = 'already_sent';
             logEntry.timestamp = Date.now();
-            ctx.job.sent++;
-            delivered = true;
-          } catch (err) {
-            const errCode = getTelegramErrorCode(err);
-            const floodMatch = errCode.match(/FLOOD_WAIT_(\d+)/);
-            const explicitSeconds = (err as { seconds?: number })?.seconds;
-            const waitSecs = explicitSeconds || (floodMatch ? Number(floodMatch[1]) : 0);
+            runtime.job.alreadySent++;
+            this.broadcastJobState(accountId, runtime.job, false);
+            continue;
+          }
 
-            if (waitSecs > 0) {
-              const totalWait = waitSecs + 2;
-              ctx.job.status = 'flood_wait';
-              for (let s = totalWait; s > 0; s--) {
-                if (ctx.jobAbortFlag) break;
-                ctx.job.floodWaitSeconds = s;
-                this.broadcastJobState(ctx);
-                const ok = await this.interruptibleSleep(ctx, 1000);
-                if (!ok) break;
-              }
-              if (ctx.jobAbortFlag) break;
-              ctx.job.floodWaitSeconds = 0;
-              ctx.job.status = ctx.jobPaused ? 'paused' : 'running';
-              this.broadcastJobState(ctx);
-              await this.waitWhilePaused(ctx);
+          await this.ensureRuntimeConnected(accountId, runtime);
+
+          // Layer 2: Live check inside the recipient's Telegram chat (catches messages sent in earlier runs)
+          // Skip live API call if chat's last message is strictly older than the channel post date
+          const chatOlderThanPost =
+            postDate > 0 &&
+            target.summary.lastMessageDate > 0 &&
+            target.summary.lastMessageDate < postDate - 300;
+          if (skipAlreadyDelivered && !chatOlderThanPost) {
+            let checkRes = await this.checkAlreadyReceivedInChat(
+              runtime.client,
+              target.inputPeer,
+              sourceInfo.channelId,
+              sourceInfo.channelTitle,
+              messageIds,
+              postTextSnippet
+            );
+            if (checkRes.floodWaitSeconds && checkRes.floodWaitSeconds > 0) {
+              const ok = await handleFloodWait(checkRes.floodWaitSeconds);
+              if (!ok) break;
+              checkRes = await this.checkAlreadyReceivedInChat(
+                runtime.client,
+                target.inputPeer,
+                sourceInfo.channelId,
+                sourceInfo.channelTitle,
+                messageIds,
+                postTextSnippet
+              );
+            }
+            if (checkRes.matched) {
+              logEntry.status = 'already_sent';
+              logEntry.timestamp = Date.now();
+              runtime.job.alreadySent++;
+              deliveredInHistory.add(target.summary.id);
+              this.broadcastJobState(accountId, runtime.job, false);
+              // Short polite pause only (no full broadcast delay for skipped chats)
+              const ok = await this.interruptibleSleep(runtime, 350, true);
+              if (!ok) break;
               continue;
             }
+          }
 
-            // Non-flood permanent error for this recipient
+          let delivered = false;
+          let networkAttempts = 0;
+          let floodWaits = 0;
+
+          while (!delivered && !runtime.abortFlag) {
+            try {
+              await this.ensureRuntimeConnected(accountId, runtime);
+              await withTimeout(
+                runtime.client.forwardMessages(target.inputPeer, {
+                  messages: messageIds,
+                  fromPeer: currentSourceEntity,
+                  dropAuthor: Boolean(config.dropAuthor),
+                  silent: Boolean(config.silent),
+                }),
+                30000,
+                'FORWARD_TIMEOUT'
+              );
+
+              logEntry.status = 'sent';
+              logEntry.timestamp = Date.now();
+              runtime.job.sent++;
+              deliveredInHistory.add(target.summary.id);
+              delivered = true;
+            } catch (err) {
+              const errCode = getTelegramErrorCode(err);
+              const floodMatch = errCode.match(/FLOOD_WAIT_(\d+)/);
+              const explicitSeconds = (err as { seconds?: number })?.seconds;
+              const waitSecs = explicitSeconds || (floodMatch ? Number(floodMatch[1]) : 0);
+
+              if (waitSecs > 0 && floodWaits < 15) {
+                floodWaits++;
+                const ok = await handleFloodWait(waitSecs);
+                if (!ok) break;
+                continue;
+              }
+
+              if (!isPermanentRecipientError(errCode) && networkAttempts < 4) {
+                networkAttempts++;
+                console.warn(
+                  `[TelegramManager] Transient error forwarding to ${target.summary.id} (attempt ${networkAttempts}):`,
+                  errCode
+                );
+                await runtime.client.disconnect().catch(() => {});
+                const ok = await this.interruptibleSleep(runtime, 5000 * networkAttempts, true);
+                if (!ok) break;
+                try {
+                  await this.ensureRuntimeConnected(accountId, runtime);
+                  // Re-resolve source entity if client switched or lost entity cache
+                  const ref = sourceInfo.channelUsername || sourceInfo.channelId;
+                  currentSourceEntity = await withTimeout(
+                    runtime.client.getEntity(ref),
+                    20000,
+                    'CONNECT_TIMEOUT'
+                  ).catch(() => currentSourceEntity);
+                } catch {
+                  // will retry on next loop iteration
+                }
+                continue;
+              }
+
+              // Permanent error for this recipient (or exhausted retries)
+              logEntry.status = 'failed';
+              logEntry.error = translateTelegramError(err);
+              logEntry.timestamp = Date.now();
+              runtime.job.failed++;
+              break;
+            }
+          }
+        } catch (unexpectedErr) {
+          console.error('[TelegramManager] Unexpected recipient loop error:', unexpectedErr);
+          if (logEntry.status === 'pending') {
             logEntry.status = 'failed';
-            logEntry.error = translateTelegramError(err);
+            logEntry.error = translateTelegramError(unexpectedErr);
             logEntry.timestamp = Date.now();
-            ctx.job.failed++;
-            break;
+            runtime.job.failed++;
           }
         }
 
-        this.broadcastJobState(ctx);
+        this.broadcastJobState(accountId, runtime.job, false);
 
-        if (i < recipients.length - 1 && !ctx.jobAbortFlag) {
+        if (i < recipients.length - 1 && !runtime.abortFlag) {
           let waitMs: number;
           if (targetDurationHours !== null) {
-            // Centered ±jitter around delaySeconds so total finish time matches targetDurationHours
             const centeredOffset = (Math.random() * 2 - 1) * jitterSeconds * 1000;
             waitMs = Math.max(1500, Math.round(delaySeconds * 1000 + centeredOffset));
           } else {
@@ -1234,37 +1952,44 @@ class TelegramManager {
               jitterSeconds > 0 ? Math.floor(Math.random() * jitterSeconds * 1000) : 0;
             waitMs = Math.round(delaySeconds * 1000 + jitterMs);
           }
-          const ok = await this.interruptibleSleep(ctx, waitMs, true);
+          const ok = await this.interruptibleSleep(runtime, waitMs, true);
           if (!ok) break;
         }
       }
 
-      if (ctx.job) {
-        if (ctx.jobAbortFlag) {
-          for (const entry of ctx.job.logs) {
-            if (entry.status === 'pending') {
-              entry.status = 'skipped';
-              ctx.job.skipped++;
-            }
+      if (runtime.abortFlag) {
+        for (const entry of runtime.job.logs) {
+          if (entry.status === 'pending') {
+            entry.status = 'skipped';
+            runtime.job.skipped++;
           }
-          ctx.job.status = 'stopped';
-        } else {
-          ctx.job.status = 'completed';
         }
-        ctx.job.currentRecipientName = null;
-        ctx.job.floodWaitSeconds = 0;
-        ctx.job.finishedAt = Date.now();
-        this.broadcastJobState(ctx);
+        runtime.job.status = 'stopped';
+      } else {
+        runtime.job.status = 'completed';
       }
-    })().catch(() => {
-      if (ctx.job) {
-        ctx.job.status = 'stopped';
-        ctx.job.finishedAt = Date.now();
-        this.broadcastJobState(ctx);
+      runtime.job.currentRecipientName = null;
+      runtime.job.floodWaitSeconds = 0;
+      runtime.job.finishedAt = Date.now();
+      this.broadcastJobState(accountId, runtime.job, true);
+
+      // If no active session still references runtime.client, disconnect cleanly after completion
+      const stillReferenced = Array.from(this.sessions.values()).some(
+        (s) => s.client === runtime.client
+      );
+      if (!stillReferenced) {
+        await runtime.client.disconnect().catch(() => {});
       }
+    })().catch((fatalErr) => {
+      console.error('[TelegramManager] Fatal forwarding job error:', fatalErr);
+      runtime.job.status = 'stopped';
+      runtime.job.currentRecipientName = null;
+      runtime.job.floodWaitSeconds = 0;
+      runtime.job.finishedAt = Date.now();
+      this.broadcastJobState(accountId, runtime.job, true);
     });
 
-    return ctx.job;
+    return job;
   }
 }
 
