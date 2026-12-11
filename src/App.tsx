@@ -196,7 +196,7 @@ export default function App() {
     { id: 'connect', label: 'اتصال اکانت', enabled: true },
     { id: 'channel', label: 'پیام کانال', enabled: isConnected },
     { id: 'chats', label: 'چت‌های شخصی', enabled: isConnected },
-    { id: 'console', label: 'گزارش ارسال', enabled: isConnected },
+    { id: 'console', label: 'درخواست‌ها و گزارش', enabled: isConnected },
   ];
 
   const displayJobForSidebar = activeJob || job;
@@ -231,12 +231,10 @@ export default function App() {
     },
     {
       id: 'console',
-      title: '04. مانیتورینگ و گزارش ارسال',
+      title: '04. درخواست‌های قبلی و گزارش ارسال',
       meta: displayJobForSidebar
         ? `${formatPersianNumber(displayJobForSidebar.sent)} ارسال‌شده · ${formatPersianNumber(displayJobForSidebar.alreadySent || 0)} تکراری`
-        : jobHistory.length > 0
-          ? `${formatPersianNumber(jobHistory.length)} درخواست قبلی`
-          : 'آماده اجرا',
+        : `${formatPersianNumber(jobHistory.length)} درخواست ثبت‌شده`,
       enabled: isConnected,
     },
   ];

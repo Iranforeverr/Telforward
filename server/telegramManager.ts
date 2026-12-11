@@ -78,6 +78,19 @@ interface DeliveryScanConfig {
   targetUserIds: string[];
   postDate?: number;
   postTextSnippet?: string;
+  ignorePostDateShortcut?: boolean;
+}
+
+interface PostFingerprint {
+  channelId: string;
+  channelTitle: string;
+  messageIds: number[];
+  postDate: number;
+  textNormalized: string;
+  mediaKeys: string[];
+  origFwdChannelId: string | null;
+  origFwdPostId: number | null;
+  origFwdDate: number | null;
 }
 
 interface ActiveJobRuntime {
@@ -107,6 +120,7 @@ interface SessionContext {
   dialogScan: DialogScanState | null;
   channelsCache: Map<string, CachedChannel>;
   sourceEntitiesCache: Map<string, CachedSourceEntity>;
+  postFingerprintsCache: Map<string, PostFingerprint>;
   lastActivityAt: number;
 }
 
@@ -206,7 +220,78 @@ function withTimeout<T>(promise: Promise<T>, ms: number, timeoutCode: string): P
 }
 
 function normalizeTextForMatch(raw: string): string {
-  return raw.replace(/\s+/g, ' ').trim().slice(0, 80);
+  return normalizeDigits(raw)
+    .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, '')
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
+function extractMediaKey(media: unknown): string | null {
+  if (!media || typeof media !== 'object') return null;
+  const m = media as {
+    className?: string;
+    photo?: { id?: { toString(): string } };
+    document?: { id?: { toString(): string } };
+    webpage?: { url?: string };
+    poll?: { id?: { toString(): string } };
+  };
+  if (m.photo?.id !== undefined) return `photo:${m.photo.id.toString()}`;
+  if (m.document?.id !== undefined) return `doc:${m.document.id.toString()}`;
+  if (m.webpage?.url) return `web:${m.webpage.url}`;
+  if (m.poll?.id !== undefined) return `poll:${m.poll.id.toString()}`;
+  return null;
+}
+
+function buildPostFingerprint(
+  channelId: string,
+  channelTitle: string,
+  msgs: ApiNamespace.Message[]
+): PostFingerprint {
+  const messageIds: number[] = [];
+  const mediaKeysSet = new Set<string>();
+  let textRaw = '';
+  let postDate = 0;
+  let origFwdChannelId: string | null = null;
+  let origFwdPostId: number | null = null;
+  let origFwdDate: number | null = null;
+
+  for (const m of msgs) {
+    if (!m) continue;
+    messageIds.push(m.id);
+    if (!textRaw && m.message) textRaw = m.message;
+    if (typeof m.date === 'number' && m.date > 0) {
+      postDate = postDate === 0 ? m.date : Math.min(postDate, m.date);
+    }
+    const mk = extractMediaKey(m.media);
+    if (mk) mediaKeysSet.add(mk);
+    if (m.fwdFrom && !origFwdChannelId) {
+      const fromId = m.fwdFrom.fromId as { channelId?: { toString(): string } } | undefined;
+      if (fromId?.channelId !== undefined) {
+        origFwdChannelId = fromId.channelId.toString();
+      }
+      if (m.fwdFrom.channelPost) {
+        origFwdPostId = Number(m.fwdFrom.channelPost);
+      }
+      if (m.fwdFrom.date) {
+        origFwdDate = Number(m.fwdFrom.date);
+      }
+    }
+  }
+
+  return {
+    channelId,
+    channelTitle,
+    messageIds,
+    postDate,
+    textNormalized: normalizeTextForMatch(textRaw),
+    mediaKeys: Array.from(mediaKeysSet),
+    origFwdChannelId,
+    origFwdPostId,
+    origFwdDate,
+  };
 }
 
 function isPermanentRecipientError(errCode: string): boolean {
@@ -424,6 +509,7 @@ class TelegramManager {
         dialogScan: null,
         channelsCache: new Map(),
         sourceEntitiesCache: new Map(),
+        postFingerprintsCache: new Map(),
         lastActivityAt: Date.now(),
       });
       return {
@@ -550,6 +636,7 @@ class TelegramManager {
         dialogScan: null,
         channelsCache: new Map(),
         sourceEntitiesCache: new Map(),
+        postFingerprintsCache: new Map(),
         lastActivityAt: Date.now(),
       });
       this.latestClientByAccount.set(user.id, client);
@@ -944,10 +1031,18 @@ class TelegramManager {
         if (groupId) {
           if (seenGroups.has(groupId)) continue;
           seenGroups.add(groupId);
-          const groupMsgs = messages
-            .filter((m) => m instanceof Api.Message && m.groupedId?.toString() === groupId)
+          const groupMsgObjects = messages.filter(
+            (m): m is ApiNamespace.Message =>
+              m instanceof Api.Message && m.groupedId?.toString() === groupId
+          );
+          const groupMsgs = groupMsgObjects
             .map((m) => m.id)
             .sort((a, b) => a - b);
+
+          const fp = buildPostFingerprint(channelId, channelTitle, groupMsgObjects);
+          for (const gid of groupMsgs) {
+            ctx.postFingerprintsCache.set(`${channelId}:${gid}`, fp);
+          }
 
           previews.push({
             sourceKey,
@@ -958,12 +1053,7 @@ class TelegramManager {
             albumMessageIds: groupMsgs.length > 0 ? groupMsgs : [msg.id],
             isAlbum: groupMsgs.length > 1,
             text:
-              messages.find(
-                (m) =>
-                  m instanceof Api.Message &&
-                  m.groupedId?.toString() === groupId &&
-                  m.message
-              )?.message ||
+              groupMsgObjects.find((m) => Boolean(m.message))?.message ||
               msg.message ||
               '',
             mediaKind: detectMediaKind(msg),
@@ -972,6 +1062,9 @@ class TelegramManager {
             noforwards,
           });
         } else {
+          const fp = buildPostFingerprint(channelId, channelTitle, [msg]);
+          ctx.postFingerprintsCache.set(`${channelId}:${msg.id}`, fp);
+
           previews.push({
             sourceKey,
             channelId,
@@ -1029,6 +1122,7 @@ class TelegramManager {
 
       let albumMessageIds = [msg.id];
       let text = msg.message || '';
+      let postMsgObjects: ApiNamespace.Message[] = [msg];
 
       if (msg.groupedId) {
         const targetGroup = msg.groupedId.toString();
@@ -1045,11 +1139,17 @@ class TelegramManager {
             m.groupedId?.toString() === targetGroup
         );
         if (matched.length > 0) {
+          postMsgObjects = matched;
           albumMessageIds = matched.map((m) => m.id).sort((a, b) => a - b);
           if (!text) {
             text = matched.find((m) => Boolean(m.message))?.message || '';
           }
         }
+      }
+
+      const fp = buildPostFingerprint(channelId, channelTitle, postMsgObjects);
+      for (const id of albumMessageIds) {
+        ctx.postFingerprintsCache.set(`${channelId}:${id}`, fp);
       }
 
       const sourceKey = `ch_${channelId}`;
@@ -1247,53 +1347,169 @@ class TelegramManager {
     }
   }
 
+  private async resolvePostFingerprint(
+    ctx: SessionContext,
+    sourceInfo: CachedSourceEntity,
+    messageIds: number[],
+    fallbackSnippet: string,
+    fallbackPostDate: number
+  ): Promise<PostFingerprint> {
+    for (const id of messageIds) {
+      const cached = ctx.postFingerprintsCache.get(`${sourceInfo.channelId}:${id}`);
+      if (cached) return cached;
+    }
+    try {
+      const fetched = await withTimeout(
+        ctx.client.getMessages(sourceInfo.entity, { ids: messageIds }),
+        15000,
+        'HISTORY_TIMEOUT'
+      );
+      const valid = fetched.filter(
+        (m): m is ApiNamespace.Message =>
+          Boolean(m) &&
+          (m instanceof Api.Message || (m as { className?: string })?.className === 'Message')
+      );
+      if (valid.length > 0) {
+        const fp = buildPostFingerprint(sourceInfo.channelId, sourceInfo.channelTitle, valid);
+        for (const id of messageIds) {
+          ctx.postFingerprintsCache.set(`${sourceInfo.channelId}:${id}`, fp);
+        }
+        return fp;
+      }
+    } catch {
+      // fallback to caller metadata
+    }
+    return {
+      channelId: sourceInfo.channelId,
+      channelTitle: sourceInfo.channelTitle,
+      messageIds,
+      postDate: fallbackPostDate,
+      textNormalized: normalizeTextForMatch(fallbackSnippet),
+      mediaKeys: [],
+      origFwdChannelId: null,
+      origFwdPostId: null,
+      origFwdDate: null,
+    };
+  }
+
   private async checkAlreadyReceivedInChat(
     client: TelegramClientType,
     inputPeer: ApiNamespace.InputPeerUser,
-    sourceChannelId: string,
-    sourceChannelTitle: string,
-    messageIds: number[],
-    postTextSnippet: string
+    fingerprint: PostFingerprint,
+    maxPages = 3
   ): Promise<{ matched: boolean; floodWaitSeconds?: number; error?: string }> {
-    const rawChannelNum = sourceChannelId.replace(/^-100/, '').replace(/^-/, '');
-    const snippetNorm = normalizeTextForMatch(postTextSnippet);
+    const rawChannelNum = fingerprint.channelId.replace(/^-100/, '').replace(/^-/, '');
+    const snippetNorm = fingerprint.textNormalized;
+    const mediaKeysSet = new Set(fingerprint.mediaKeys);
+    const msgIdSet = new Set(fingerprint.messageIds.map((id) => Number(id)));
+    const PAGE_SIZE = 50;
+
+    let offsetId = 0;
 
     try {
-      const recent = await withTimeout(
-        client.getMessages(inputPeer, { limit: 10 }),
-        20000,
-        'HISTORY_TIMEOUT'
-      );
+      for (let page = 0; page < maxPages; page++) {
+        const batch = await withTimeout(
+          client.getMessages(inputPeer, {
+            limit: PAGE_SIZE,
+            ...(offsetId > 0 ? { offsetId } : {}),
+          }),
+          20000,
+          'HISTORY_TIMEOUT'
+        );
 
-      for (const m of recent) {
-        if (!m || !(m instanceof Api.Message)) continue;
+        if (!batch || batch.length === 0) break;
 
-        // Match 1: Official forward from the exact channel + message ID
-        if (m.fwdFrom) {
-          const fwdChannelPost = m.fwdFrom.channelPost;
-          if (fwdChannelPost && messageIds.includes(fwdChannelPost)) {
-            const fromId = m.fwdFrom.fromId;
+        let oldestMsgId = 0;
+        let oldestMsgDate = 0;
+
+        for (const m of batch) {
+          if (
+            !m ||
+            (!(m instanceof Api.Message) && (m as { className?: string })?.className !== 'Message')
+          ) {
+            continue;
+          }
+
+          if (typeof m.id === 'number' && (oldestMsgId === 0 || m.id < oldestMsgId)) {
+            oldestMsgId = m.id;
+          }
+          if (typeof m.date === 'number' && m.date > 0) {
+            oldestMsgDate = oldestMsgDate === 0 ? m.date : Math.min(oldestMsgDate, m.date);
+          }
+
+          // Match 1: Official forward from the exact source channel
+          if (m.fwdFrom) {
+            const fwdChannelPost = m.fwdFrom.channelPost ? Number(m.fwdFrom.channelPost) : 0;
+            const fwdDate = m.fwdFrom.date ? Number(m.fwdFrom.date) : 0;
+            const fromId = m.fwdFrom.fromId as
+              | { channelId?: { toString(): string } }
+              | undefined;
+            const fromChannelNum =
+              fromId && fromId.channelId !== undefined ? fromId.channelId.toString() : null;
+
+            if (fromChannelNum && fromChannelNum === rawChannelNum) {
+              if (
+                (fwdChannelPost > 0 && msgIdSet.has(fwdChannelPost)) ||
+                (fingerprint.postDate > 0 && fwdDate === fingerprint.postDate)
+              ) {
+                return { matched: true };
+              }
+            }
+
+            // Match 2: Channel post itself was forwarded from another channel -> match original fwdFrom
             if (
-              fromId &&
-              'channelId' in fromId &&
-              (fromId as ApiNamespace.PeerChannel).channelId.toString() === rawChannelNum
+              fingerprint.origFwdChannelId &&
+              fromChannelNum === fingerprint.origFwdChannelId &&
+              ((fingerprint.origFwdPostId && fwdChannelPost === fingerprint.origFwdPostId) ||
+                (fingerprint.origFwdDate && fwdDate === fingerprint.origFwdDate))
             ) {
               return { matched: true };
             }
-            if (m.out && m.fwdFrom.fromName && m.fwdFrom.fromName === sourceChannelTitle) {
+
+            // Match 3: Forward by channel title + channelPost ID fallback
+            if (
+              m.out &&
+              fwdChannelPost > 0 &&
+              msgIdSet.has(fwdChannelPost) &&
+              m.fwdFrom.fromName &&
+              m.fwdFrom.fromName === fingerprint.channelTitle
+            ) {
+              return { matched: true };
+            }
+          }
+
+          // Match 4: Exact media ID match (catches photos, videos, documents, albums even with dropAuthor=true & no caption)
+          if (m.out && mediaKeysSet.size > 0 && m.media) {
+            const mk = extractMediaKey(m.media);
+            if (mk && mediaKeysSet.has(mk)) {
+              return { matched: true };
+            }
+          }
+
+          // Match 5: Normalized outgoing text / caption match (works with dropAuthor=true or copied message)
+          if (m.out && snippetNorm.length >= 6 && m.message) {
+            const msgNorm = normalizeTextForMatch(m.message);
+            if (
+              msgNorm.length >= 6 &&
+              (msgNorm === snippetNorm ||
+                msgNorm.includes(snippetNorm) ||
+                (msgNorm.length >= 20 && snippetNorm.includes(msgNorm)))
+            ) {
               return { matched: true };
             }
           }
         }
 
-        // Match 2: Copy without author (dropAuthor: true) matching outgoing text snippet
-        if (m.out && snippetNorm.length >= 12 && m.message) {
-          const msgNorm = normalizeTextForMatch(m.message);
-          if (msgNorm === snippetNorm || msgNorm.startsWith(snippetNorm)) {
-            return { matched: true };
-          }
+        // Stop paging if fewer than PAGE_SIZE returned, or we already passed older than postDate
+        if (batch.length < PAGE_SIZE || oldestMsgId === 0 || oldestMsgId === offsetId) {
+          break;
         }
+        if (fingerprint.postDate > 0 && oldestMsgDate > 0 && oldestMsgDate < fingerprint.postDate - 300) {
+          break;
+        }
+        offsetId = oldestMsgId;
       }
+
       return { matched: false };
     } catch (err) {
       const errCode = getTelegramErrorCode(err);
@@ -1404,6 +1620,15 @@ class TelegramManager {
 
     const postDate = Number(config.postDate) || 0;
     const postTextSnippet = String(config.postTextSnippet || '').trim().slice(0, 140);
+    const ignorePostDateShortcut = Boolean(config.ignorePostDateShortcut);
+    const fingerprint = await this.resolvePostFingerprint(
+      ctx,
+      sourceInfo,
+      messageIds,
+      postTextSnippet,
+      postDate
+    );
+    const effectivePostDate = fingerprint.postDate || postDate;
     const deliveredInHistory = jobStore.getDeliveredUserIdsForPost(
       accountId,
       sourceInfo.channelId,
@@ -1421,9 +1646,10 @@ class TelegramManager {
       if (deliveredInHistory.has(r.summary.id)) {
         alreadySentIds.push(r.summary.id);
       } else if (
-        postDate > 0 &&
+        !ignorePostDateShortcut &&
+        effectivePostDate > 0 &&
         r.summary.lastMessageDate > 0 &&
-        r.summary.lastMessageDate < postDate - 300
+        r.summary.lastMessageDate < effectivePostDate - 300
       ) {
         // Chat had no messages since before the channel post existed => 100% NOT sent
         notSentIds.push(r.summary.id);
@@ -1512,10 +1738,8 @@ class TelegramManager {
           let res = await this.checkAlreadyReceivedInChat(
             runtime.client,
             target.inputPeer,
-            sourceInfo.channelId,
-            sourceInfo.channelTitle,
-            messageIds,
-            postTextSnippet
+            fingerprint,
+            3
           );
 
           if (res.floodWaitSeconds && res.floodWaitSeconds > 0) {
@@ -1524,10 +1748,8 @@ class TelegramManager {
             res = await this.checkAlreadyReceivedInChat(
               runtime.client,
               target.inputPeer,
-              sourceInfo.channelId,
-              sourceInfo.channelTitle,
-              messageIds,
-              postTextSnippet
+              fingerprint,
+              3
             );
           }
 
@@ -1730,6 +1952,14 @@ class TelegramManager {
     const skipAlreadyDelivered = config.skipAlreadyDelivered !== false;
     const postTextSnippet = String(config.postTextSnippet || '').trim().slice(0, 140);
     const postDate = Number(config.postDate) || 0;
+    const jobFingerprint = await this.resolvePostFingerprint(
+      ctx,
+      sourceInfo,
+      messageIds,
+      postTextSnippet,
+      postDate
+    );
+    const effectiveJobPostDate = jobFingerprint.postDate || postDate;
 
     const initialLogs: ForwardingLogEntry[] = recipients.map((r) => ({
       userId: r.summary.id,
@@ -1822,20 +2052,17 @@ class TelegramManager {
 
           await this.ensureRuntimeConnected(accountId, runtime);
 
-          // Layer 2: Live check inside the recipient's Telegram chat (catches messages sent in earlier runs)
-          // Skip live API call if chat's last message is strictly older than the channel post date
+          // Layer 2: Live deep check inside the recipient's Telegram chat (up to 150 messages)
           const chatOlderThanPost =
-            postDate > 0 &&
+            effectiveJobPostDate > 0 &&
             target.summary.lastMessageDate > 0 &&
-            target.summary.lastMessageDate < postDate - 300;
+            target.summary.lastMessageDate < effectiveJobPostDate - 300;
           if (skipAlreadyDelivered && !chatOlderThanPost) {
             let checkRes = await this.checkAlreadyReceivedInChat(
               runtime.client,
               target.inputPeer,
-              sourceInfo.channelId,
-              sourceInfo.channelTitle,
-              messageIds,
-              postTextSnippet
+              jobFingerprint,
+              3
             );
             if (checkRes.floodWaitSeconds && checkRes.floodWaitSeconds > 0) {
               const ok = await handleFloodWait(checkRes.floodWaitSeconds);
@@ -1843,10 +2070,8 @@ class TelegramManager {
               checkRes = await this.checkAlreadyReceivedInChat(
                 runtime.client,
                 target.inputPeer,
-                sourceInfo.channelId,
-                sourceInfo.channelTitle,
-                messageIds,
-                postTextSnippet
+                jobFingerprint,
+                3
               );
             }
             if (checkRes.matched) {
@@ -1882,6 +2107,7 @@ class TelegramManager {
 
               logEntry.status = 'sent';
               logEntry.timestamp = Date.now();
+              target.summary.lastMessageDate = Math.floor(Date.now() / 1000);
               runtime.job.sent++;
               deliveredInHistory.add(target.summary.id);
               delivered = true;

@@ -183,6 +183,7 @@ export const telegramApi = {
       targetUserIds: string[];
       postDate?: number;
       postTextSnippet?: string;
+      ignorePostDateShortcut?: boolean;
     }
   ) =>
     requestJson<{ scan: DeliveryScanState }>(

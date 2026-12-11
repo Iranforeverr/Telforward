@@ -86,6 +86,7 @@ export function PrivateChatsPanel({
   const [scan, setScan] = useState<DeliveryScanState | null>(null);
   const [scanBusy, setScanBusy] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [ignorePostDateShortcut, setIgnorePostDateShortcut] = useState(false);
 
   const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
   const stopScanRef = useRef(false);
@@ -334,6 +335,7 @@ export function PrivateChatsPanel({
         targetUserIds: targetIds,
         postDate: selectedPost.date,
         postTextSnippet: selectedPost.text.slice(0, 140),
+        ignorePostDateShortcut,
       });
       setScan(res.scan);
     } catch (err) {
@@ -400,7 +402,7 @@ export function PrivateChatsPanel({
                 <span>بررسی دقیق قبل از ارسال: برای چند نفر نفرستاده‌ایم؟</span>
               </h3>
               <p className="mt-1 text-xs leading-6 text-slate-600">
-                بدون ارسال هیچ پیامی، مشخص می‌کند از بین{' '}
+                بدون ارسال هیچ پیامی، تا ۱۵۰ پیام آخر هر چت (از جمله پیام‌های فورواردی، عکس/ویدیو و متن) بررسی می‌شود تا دقیقاً مشخص شود از بین{' '}
                 <strong className="tabular-nums text-slate-900">
                   {formatPersianNumber(
                     selectedUserIds.size > 0 ? selectedUserIds.size : filteredChats.length
@@ -408,6 +410,18 @@ export function PrivateChatsPanel({
                 </strong>{' '}
                 چت انتخابی چند نفر پیام #{selectedPost.messageId} از «{selectedPost.channelTitle}» را قبلاً دریافت کرده‌اند و چند نفر هنوز نگرفته‌اند.
               </p>
+              <label className="mt-2.5 inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={ignorePostDateShortcut}
+                  onChange={(e) => setIgnorePostDateShortcut(e.target.checked)}
+                  disabled={isScanning}
+                  className="h-4 w-4 rounded border-slate-300 text-[#0284C7] focus:ring-[#0284C7]"
+                />
+                <span>
+                  بررسی عمیق همه چت‌ها (حتی چت‌هایی که آخرین پیامشان قدیمی‌تر از تاریخ انتشار پست است)
+                </span>
+              </label>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -551,6 +565,11 @@ export function PrivateChatsPanel({
                       {formatPersianNumber(activeScanForPost.alreadySentIds.length)} نفر
                     </strong>{' '}
                     قبلاً آن را دریافت کرده‌اند.
+                    {activeScanForPost.instantNotSentCount > 0 && (
+                      <span className="mt-0.5 block text-[11px] text-slate-500">
+                        ({formatPersianNumber(activeScanForPost.instantNotSentCount)} چت به‌دلیل قدیمی‌تر بودن آخرین پیامشان از تاریخ انتشار پست به‌صورت آنی و بقیه با بررسی عمیق پیام‌های چت تشخیص داده شدند.)
+                      </span>
+                    )}
                   </p>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">

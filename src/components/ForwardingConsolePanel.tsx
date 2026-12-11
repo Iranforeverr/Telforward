@@ -460,31 +460,40 @@ export function ForwardingConsolePanel({
         </section>
       )}
 
-      {jobHistory.length > 0 && (
-        <section className="rounded-xl border border-slate-200 bg-white p-6 md:p-8">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
-            <div className="flex items-center gap-2">
-              <History className="h-5 w-5 text-slate-600" />
-              <div>
-                <h3 className="text-base font-bold text-slate-900">
-                  درخواست‌های ثبت‌شده این اکانت ({formatPersianNumber(jobHistory.length)})
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  هر زمان با شماره تلفن یا سشن وارد شوید، وضعیت درخواست‌های قبلی و در حال اجرا اینجا نمایش داده می‌شود.
-                </p>
-              </div>
+      <section className="rounded-xl border border-slate-200 bg-white p-6 md:p-8">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+          <div className="flex items-center gap-2">
+            <History className="h-5 w-5 text-slate-600" />
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                درخواست‌های قبلی و فعال این اکانت ({formatPersianNumber(jobHistory.length)})
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                هر زمان با شماره تلفن یا سشن وارد شوید، تمام عملیات‌های این اکانت اینجا نمایش داده می‌شوند و می‌توانید ادامه دهید یا کنترل کنید.
+              </p>
             </div>
-            <button
-              type="button"
-              onClick={handleRefreshHistory}
-              disabled={refreshingHistory}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshingHistory ? 'animate-spin' : ''}`} />
-              <span>بروزرسانی</span>
-            </button>
           </div>
+          <button
+            type="button"
+            onClick={handleRefreshHistory}
+            disabled={refreshingHistory}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshingHistory ? 'animate-spin' : ''}`} />
+            <span>بروزرسانی</span>
+          </button>
+        </div>
 
+        {jobHistory.length === 0 ? (
+          <div className="py-8 text-center">
+            <p className="text-sm font-medium text-slate-700">
+              هنوز هیچ درخواست فورواردی برای این اکانت در تاریخچه سرور ثبت نشده است.
+            </p>
+            <p className="mt-1.5 text-xs leading-6 text-slate-500">
+              از این به بعد هر عملیات ارسالی که شروع کنید به‌صورت خودکار اینجا ذخیره می‌شود تا حتی پس از بستن مرورگر یا ورود مجدد بتوانید وضعیتش را ببینید و باقی‌مانده‌ها را ادامه دهید.
+            </p>
+          </div>
+        ) : (
           <div className="mt-4 divide-y divide-slate-100">
             {jobHistory.map((item) => {
               const isSelected = job?.id === item.id;
@@ -585,8 +594,8 @@ export function ForwardingConsolePanel({
               );
             })}
           </div>
-        </section>
-      )}
+        )}
+      </section>
     </div>
   );
 }
